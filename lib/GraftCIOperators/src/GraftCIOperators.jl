@@ -10,5 +10,7 @@ export Create, Annihilate, NormalizedFermionMonomial, normalize_monomials,
     ThreadedRows, StaticContiguousRows, CanonicalKernelOrder, mul!, diagonal!,
     hermiticity_certificate, action_workspace, OperatorRoutingClass,
     DisabledLocalPartition, ExactLocalConnectivity, DiagnosticThresholdConnectivity,
-    LocalHilbertPartitionReport
+    LocalHilbertPartitionReport, local_partition_report,
+    ActionWorkspace, one_body_terms, density_density_terms, kanamori_terms,
+    coulomb_terms, BareCoulombTensor, AntisymmetrizedVertex
 end
