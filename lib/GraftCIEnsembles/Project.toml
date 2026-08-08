@@ -1,0 +1,17 @@
+name = "GraftCIEnsembles"
+uuid = "a74a9907-389e-4735-8921-285df38655ed"
+authors = ["Weiyi Guo <108939248+weiyiguo9@users.noreply.github.com>"]
+version = "0.1.0"
+license = "Apache-2.0"
+
+[deps]
+GraftCIBasis = "e82b2cd8-15fa-4546-b230-16fdcda9887a"
+GraftCISubspaces = "10762cef-8558-4804-b9cc-daf141fb7b5e"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+
+[sources]
+GraftCIBasis = {path = "../GraftCIBasis"}
+GraftCISubspaces = {path = "../GraftCISubspaces"}
+
+[compat]
+julia = "1.11"

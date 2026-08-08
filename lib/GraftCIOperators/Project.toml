@@ -1,0 +1,15 @@
+name = "GraftCIOperators"
+uuid = "8a50ab26-0a58-48cf-b48d-014c218ce337"
+authors = ["Weiyi Guo <108939248+weiyiguo9@users.noreply.github.com>"]
+version = "0.1.0"
+license = "Apache-2.0"
+
+[deps]
+GraftCIBasis = "e82b2cd8-15fa-4546-b230-16fdcda9887a"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+
+[sources]
+GraftCIBasis = {path = "../GraftCIBasis"}
+
+[compat]
+julia = "1.11"

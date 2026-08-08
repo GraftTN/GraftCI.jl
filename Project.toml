@@ -1,0 +1,16 @@
+[deps]
+GraftCIBasis = "e82b2cd8-15fa-4546-b230-16fdcda9887a"
+GraftCIOperators = "8a50ab26-0a58-48cf-b48d-014c218ce337"
+GraftCISubspaces = "10762cef-8558-4804-b9cc-daf141fb7b5e"
+GraftCIEnsembles = "a74a9907-389e-4735-8921-285df38655ed"
+GraftCISolver = "bdcf6cc9-89e0-4aa5-b228-21b7c2b4a9b5"
+
+[sources]
+GraftCIBasis = {path = "lib/GraftCIBasis"}
+GraftCIOperators = {path = "lib/GraftCIOperators"}
+GraftCISubspaces = {path = "lib/GraftCISubspaces"}
+GraftCIEnsembles = {path = "lib/GraftCIEnsembles"}
+GraftCISolver = {path = "lib/GraftCISolver"}
+
+[compat]
+julia = "1.11"
