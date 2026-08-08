@@ -211,14 +211,119 @@ struct CIScanResult <: AbstractImpuritySolveResult
     lanes::Vector{AbstractImpuritySolveResult}
     statuses::Vector{Symbol}
 end
+"""Certified eigenvectors for one fixed particle-number sector."""
+struct CIGreensSector{S,A}
+    charge::Int
+    energies::Vector{Float64}
+    vectors::Matrix{ComplexF64}
+    space::S
+    hamiltonian::A
+    identity::RequestIdentity
+    status::Symbol
+    function CIGreensSector(charge::Integer, energies::AbstractVector{<:Real},
+                            vectors::AbstractMatrix{<:Number}, space, hamiltonian;
+                            identity=nothing, status::Symbol=:converged)
+        charge >= 0 || throw(ArgumentError("sector charge must be nonnegative"))
+        E = Float64.(energies); V = ComplexF64.(vectors)
+        length(E) == size(V, 2) || throw(DimensionMismatch("sector energies and vectors disagree"))
+        size(V, 1) == length(space) || throw(DimensionMismatch("sector vectors do not match ConfigSpace"))
+        isempty(E) && throw(ArgumentError("sector must contain at least one eigenpair"))
+        all(isfinite, E) && all(isfinite, real.(V)) && all(isfinite, imag.(V)) ||
+            throw(ArgumentError("sector eigenpairs must be finite"))
+        isapprox(V' * V, I(size(V,2)); atol=1e-8, rtol=1e-8) ||
+            throw(ArgumentError("sector vectors must be orthonormal"))
+        status in (:converged, :partial, :uncertified) ||
+            throw(ArgumentError("unsupported sector convergence status"))
+        identity_value = identity === nothing ? RequestIdentity((:greens_sector, charge, E, V, GraftCIBasis.config_identity(space))) :
+            (identity isa RequestIdentity ? identity : RequestIdentity(identity))
+        new{typeof(space),typeof(hamiltonian)}(Int(charge), E, V, space, hamiltonian,
+                                                identity_value, status)
+    end
+end
+
+"""Input to explicit cross-sector Lehmann assembly."""
+struct CIGreensStart
+    charge::Int
+    states::Vector{Int}
+    function CIGreensStart(charge::Integer, states::AbstractVector{<:Integer}=[1])
+        charge >= 0 || throw(ArgumentError("starting-sector charge must be nonnegative"))
+        values = Int.(collect(states)); !isempty(values) && all(>(0), values) && allunique(values) ||
+            throw(ArgumentError("starting-sector state indices must be positive"))
+        new(Int(charge), values)
+    end
+end
+
 struct CIGreensRequest <: AbstractImpuritySolveRequest
     sectors::Tuple
     indices::Vector{Int}
     addition::Bool
     removal::Bool
-    beta::Float64
+    beta::Union{Nothing,Float64}
     mu::Float64
+    included_mu::Float64
+    zero_temperature::Bool
+    zgrid::Union{Nothing,Vector{ComplexF64}}
+    self_energy::Bool
+    coverage_status::Symbol
+    coverage_certified::Bool
+    source_states::Union{Nothing,Vector{Int}}
+    source_state_sets::Tuple
+    function CIGreensRequest(sectors::Tuple; indices=nothing, addition::Bool=true,
+                             removal::Bool=true, beta=nothing, mu::Real=0.0,
+                             included_mu::Real=0.0, zero_temperature::Bool=false,
+                             zgrid=nothing, self_energy::Bool=false,
+                             coverage_status::Symbol=:unknown, coverage_certified::Bool=false,
+                             source_states=nothing,
+                             source_state_sets=nothing)
+        isempty(sectors) && throw(ArgumentError("CIGreensRequest requires at least one starting sector"))
+        all(s -> s isa CIGreensSector || s isa Integer || s isa CIGreensStart, sectors) ||
+            throw(ArgumentError("sectors must be CIGreensSector, CIGreensStart, or charge values"))
+        addition || removal || throw(ArgumentError("at least one of addition/removal must be enabled"))
+        μ = Float64(mu); μin = Float64(included_mu)
+        isfinite(μ) && isfinite(μin) || throw(ArgumentError("chemical potentials must be finite"))
+        β = if zero_temperature
+            beta === nothing || throw(ArgumentError("zero-temperature requests use an explicit zero_temperature flag"))
+            nothing
+        else
+            beta === nothing && throw(ArgumentError("finite-temperature requests require beta"))
+            value = Float64(beta); isfinite(value) && value > 0 || throw(ArgumentError("beta must be finite and positive")); value
+        end
+        grid = if zgrid === nothing
+            nothing
+        else
+            values = ComplexF64.(collect(zgrid)); isempty(values) && throw(ArgumentError("zgrid must be nonempty"))
+            all(z -> isfinite(real(z)) && isfinite(imag(z)), values) || throw(ArgumentError("zgrid must be finite"))
+            all(k -> (real(values[k]), imag(values[k])) < (real(values[k+1]), imag(values[k+1])),
+                1:max(0, length(values)-1)) || throw(ArgumentError("zgrid must be strictly ordered"))
+            values
+        end
+        states = source_states === nothing ? nothing : Int.(collect(source_states))
+        states === nothing || ((!isempty(states) && all(>(0), states) && allunique(states)) ||
+            throw(ArgumentError("source state indices must be positive and unique")))
+        coverage_status in (:complete, :partial, :unknown) || throw(ArgumentError("invalid coverage status"))
+        idx = indices === nothing ? Int[] : Int.(collect(indices))
+        (all(>(0), idx) && allunique(idx)) ||
+            throw(ArgumentError("one-particle indices must be unique positive integers"))
+        sets = source_state_sets === nothing ?
+            ntuple(i -> sectors[i] isa CIGreensStart ? sectors[i].states : states,
+                   length(sectors)) : Tuple(source_state_sets)
+        length(sets) == length(sectors) || throw(DimensionMismatch("source-state set count"))
+        for set in sets
+            if set !== nothing
+                (set isa AbstractVector && !isempty(set) &&
+                 all(x -> x isa Integer && x > 0, set) && allunique(set)) ||
+                    throw(ArgumentError("source_state_sets entries must be nonempty unique positive integers"))
+            end
+        end
+        charges = [s isa CIGreensSector ? s.charge : s isa CIGreensStart ? s.charge : Int(s) for s in sectors]
+        allunique(charges) || throw(ArgumentError("starting sectors must have unique particle charges"))
+        new(sectors, idx, addition, removal, β, μ, μin, zero_temperature, grid,
+            self_energy, coverage_status, coverage_certified, states, sets)
+    end
 end
+
+CIGreensRequest(sectors, indices, addition::Bool, removal::Bool, beta, mu) =
+    CIGreensRequest(Tuple(sectors); indices, addition, removal, beta, mu)
 struct CIGreensResult{T} <: AbstractCISolveResult
     poles::Vector{LehmannPole{T}}
     grid::Union{Nothing,Vector{ComplexF64}}
@@ -226,6 +331,25 @@ struct CIGreensResult{T} <: AbstractCISolveResult
     self_energy::Union{Nothing,Array{ComplexF64,3}}
     coverage_status::Symbol
     identities::NamedTuple
+    diagnostics::NamedTuple
+    sector_status::Tuple
+end
+
+CIGreensResult(poles::Vector{LehmannPole{T}}, grid, green, self_energy,
+               coverage_status::Symbol, identities::NamedTuple) where {T} =
+    CIGreensResult{T}(poles, grid, green, self_energy, coverage_status, identities, (;), ())
+
+struct CIGreensTermination <: AbstractCISolveResult
+    reason::Symbol
+    poles::Vector{LehmannPole{ComplexF64}}
+    coverage_status::Symbol
+    identities::NamedTuple
+    diagnostics::NamedTuple
+    sector_status::Tuple
+end
+struct _GreensSectorTermination <: Exception
+    reason::Symbol
+    diagnostics::NamedTuple
 end
 
 "Persistent identities use a tagged structural encoding and SHA-256, never Julia hash."
@@ -838,6 +962,637 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
         workspace.state = _WorkspaceState(previous.generation + 1,
                                           lanes, lanes, result,
                                           preflight_problem)
+        result
+    finally
+        Base.unlock(workspace.lock)
+    end
+end
+
+# ---------------------------------------------------------------------------
+# G6 cross-sector Lehmann assembly
+
+function _materialize_greens_sectors(solver::CISolver,
+                                     problem::GraftImpurityProblems.ImpurityProblem,
+                                     request::CIGreensRequest,
+                                     available_bytes::Int=solver.max_bytes)
+    all(s -> s isa CIGreensSector, request.sectors) && return request
+    all(s -> s isa Integer || s isa CIGreensStart, request.sectors) ||
+        throw(CIPreflightError(:sector_identity, "Green sectors must be uniformly typed"))
+    action_ids = GraftImpurityProblems.symmetry_action_identities(problem.symmetry)
+    isempty(action_ids) && throw(CIPreflightError(:action, "problem declares no physical action"))
+    action_identity = first(action_ids)
+    semantics = GraftImpurityProblems.action_semantics(action_identity)
+    semantics isa GraftImpurityProblems.ChargeU1ActionSemantics &&
+        all(weight -> weight == 1, semantics.generator) ||
+        throw(CIPreflightError(:unsupported_action, "Green-function execution requires certified ChargeU1"))
+    sectors = CIGreensSector[]
+    for (sector_index, charge_value) in enumerate(request.sectors)
+        charge = charge_value isa CIGreensStart ? charge_value.charge : Int(charge_value)
+        manifold = TargetIrrep(action_identity, U1Irrep(charge))
+        layout = GraftImpurityProblems.problem_layout(problem)
+        nimp = length(GraftImpurityFoundations.flavors(layout))
+        nbath = length(GraftImpurityBaths.bath_orbitals(problem.bath))
+        candidate_space = ConfigSpace(nbath, nimp, solver.reference, charge, solver.truncation)
+        length(candidate_space) > 0 || throw(CIPreflightError(:empty_space, "starting Green sector is empty"))
+        selected_states = request.source_state_sets[sector_index]
+        roots = selected_states === nothing ? 1 : maximum(selected_states)
+        subtarget = Lowest(min(roots, length(candidate_space)))
+        solve_request = CISolveRequest(manifold, subtarget)
+        lane = try
+            _build_lane(solver, problem, manifold; request_target=subtarget,
+                        request_identity=solve_request)
+        catch error
+            _raise_preflight(error)
+        end
+        lane.subspace_policy === nothing ||
+            (lane = merge(lane, (subspace_policy=_policy_with_max_bytes(lane.subspace_policy,
+                                                                         available_bytes),)))
+        result = _execute_checked(solver, lane, solve_request)
+        result isa CIRitzSolveResult || throw(_GreensSectorTermination(
+            result isa CINonconvergedResult ? result.reason : :unsupported,
+            (charge=charge, result_type=typeof(result),
+             diagnostics=result isa CINonconvergedResult ? result.diagnostics : (;))))
+        push!(sectors, CIGreensSector(charge, result.values, result.vectors,
+                                      lane.space, lane.hamiltonian;
+                                      identity=result.identities.request,
+                                      status=:converged))
+    end
+    CIGreensRequest(Tuple(sectors); indices=request.indices,
+                    addition=request.addition, removal=request.removal,
+                    beta=request.beta, mu=request.mu,
+                    included_mu=request.included_mu,
+                    zero_temperature=request.zero_temperature,
+                    zgrid=request.zgrid, self_energy=request.self_energy,
+                    coverage_status=request.coverage_status,
+                    coverage_certified=request.coverage_certified,
+                    source_states=request.source_states,
+                    source_state_sets=request.source_state_sets)
+end
+
+function _reuse_greens_sectors(workspace::CIWorkspace, request::CIGreensRequest,
+                               solver::CISolver)
+    all(s -> s isa Integer || s isa CIGreensStart, request.sectors) || return request
+    current_policy = SolverPolicyIdentity((solver.reference, solver.truncation,
+        solver.energy_convention, solver.action_policy, solver.subspace_policy,
+        solver.max_iterations, solver.max_matvecs, solver.max_bytes))
+    workspace.last_result isa CIGreensResult || return request
+    hasproperty(workspace.last_result.identities, :solver_policy) || return request
+    workspace.last_result.identities.solver_policy == current_policy || return request
+    cached = Dict{Int,CIGreensSector}()
+    for lane in workspace.lanes
+        lane isa CIGreensSector && (cached[lane.charge] = lane)
+    end
+    all(charge -> haskey(cached, charge isa CIGreensStart ? charge.charge : Int(charge)), request.sectors) ||
+        return request
+    for (i, charge) in enumerate(request.sectors)
+        needed = request.source_state_sets[i] === nothing ? 1 : maximum(request.source_state_sets[i])
+        size(cached[charge isa CIGreensStart ? charge.charge : Int(charge)].vectors, 2) >= needed || return request
+    end
+    sectors = Tuple(cached[charge isa CIGreensStart ? charge.charge : Int(charge)] for charge in request.sectors)
+    CIGreensRequest(sectors; indices=request.indices, addition=request.addition,
+                    removal=request.removal, beta=request.beta, mu=request.mu,
+                    included_mu=request.included_mu,
+                    zero_temperature=request.zero_temperature,
+                    zgrid=request.zgrid, self_energy=request.self_energy,
+                    coverage_status=request.coverage_status,
+                    coverage_certified=request.coverage_certified,
+                    source_states=request.source_states,
+                    source_state_sets=request.source_state_sets)
+end
+
+function _greens_preflight_budget(solver::CISolver,
+                                 problem::GraftImpurityProblems.ImpurityProblem,
+                                 request::CIGreensRequest)
+    layout = GraftImpurityProblems.problem_layout(problem)
+    nimp = length(GraftImpurityFoundations.flavors(layout)); nbath = length(GraftImpurityBaths.bath_orbitals(problem.bath))
+    total = nimp + nbath
+    charges = Int[]
+    for entry in request.sectors
+        charge = entry isa CIGreensSector ? entry.charge :
+                 (entry isa CIGreensStart ? entry.charge : Int(entry))
+        push!(charges, charge)
+        request.addition && charge < total && push!(charges, charge + 1)
+        request.removal && charge > 0 && push!(charges, charge - 1)
+    end
+    unique!(charges)
+    terms = _impurity_terms(problem)
+    persistent = _problem_snapshot_bytes(problem)
+    for charge in charges
+        persistent += _preflight_lane_bytes(solver, total, length(terms), nbath,
+                                            nimp, solver.reference, charge)
+    end
+    nindices = isempty(request.indices) ? total : length(request.indices)
+    source_count = sum(request.source_state_sets[i] === nothing ?
+                       (request.sectors[i] isa CIGreensSector ? size(request.sectors[i].vectors, 2) : 1) :
+                       length(request.source_state_sets[i]) for i in eachindex(request.sectors))
+    persistent += BigInt(sizeof(ComplexF64)) * BigInt(max(1, source_count)) * BigInt(max(1, nindices))
+    # Retained starting Ritz columns, one peak destination-owned transition
+    # block/workspace, and the worst projected residue table are charged
+    # before any sector or resolver allocation.  The global mode count is a
+    # conservative dimension bound when an integer charge shorthand is used;
+    # exact lane dimensions remain charged by _preflight_lane_bytes above.
+    # Exact projected dimensions from the public strict/rectangular recipe;
+    # this avoids allocating ConfigSpace merely to charge transient buffers.
+    function big_binom(n::Int, k::Int)
+        (k < 0 || k > n) && return big(0)
+        k = min(k, n - k); value = big(1)
+        for i in 1:k
+            value = (value * (n - k + i)) ÷ i
+        end
+        value
+    end
+    function charge_dim(charge::Int)
+        ref = solver.reference.occupied; lv = sum(ref); lc = length(ref) - lv
+        max_h = solver.truncation isa StrictChargeTransfer ? min(solver.truncation.max_order, lv + lc) : solver.truncation.max_holes
+        max_p = solver.truncation isa StrictChargeTransfer ? min(solver.truncation.max_order, lv + lc) : solver.truncation.max_particles
+        dim = big(0)
+        for nh in 0:lv, np in 0:lc
+            allowed = solver.truncation isa StrictChargeTransfer ? nh + np <= max_h : nh <= max_h && np <= max_p
+            allowed || continue
+            nf = charge - lv + nh - np
+            0 <= nf <= nimp || continue
+            dim += big_binom(lv, nh) * big_binom(lc, np) * big_binom(nimp, nf)
+        end
+        dim
+    end
+    start_dims = [charge_dim(entry isa CIGreensSector ? entry.charge :
+                             entry isa CIGreensStart ? entry.charge : Int(entry))
+                  for entry in request.sectors]
+    selected_counts = [request.source_state_sets[i] === nothing ?
+                       (request.sectors[i] isa CIGreensSector ? size(request.sectors[i].vectors, 2) : 1) :
+                       length(request.source_state_sets[i]) for i in eachindex(request.sectors)]
+    stored_counts = [request.source_state_sets[i] === nothing ?
+                     (request.sectors[i] isa CIGreensSector ? size(request.sectors[i].vectors, 2) : 1) :
+                     maximum(request.source_state_sets[i]) for i in eachindex(request.sectors)]
+    target_dims = BigInt[]
+    pole_storage = big(0)
+    for (entry, selected_count) in zip(request.sectors, selected_counts)
+        charge = entry isa CIGreensSector ? entry.charge : entry isa CIGreensStart ? entry.charge : Int(entry)
+        request.addition && charge < total && begin
+            d = charge_dim(charge + 1); push!(target_dims, d); pole_storage += BigInt(selected_count) * d
+        end
+        request.removal && charge > 0 && begin
+            d = charge_dim(charge - 1); push!(target_dims, d); pole_storage += BigInt(selected_count) * d
+        end
+    end
+    max_start_dim = isempty(start_dims) ? big(1) : maximum(start_dims)
+    max_target_dim = isempty(target_dims) ? big(1) : maximum(target_dims)
+    retained_start_vectors = sum(BigInt(start_dims[i]) * BigInt(stored_counts[i]) for i in eachindex(start_dims); init=big(0))
+    persistent += BigInt(sizeof(ComplexF64)) * (retained_start_vectors +
+                  retained_start_vectors +
+                  retained_start_vectors +
+                  max_target_dim * BigInt(max(1, nindices + 1)) +
+                  max(pole_storage, big(1)) * BigInt(max(1, nindices^2)))
+    persistent += max_target_dim * BigInt(sizeof(Int) + sizeof(Float64))
+    if request.zgrid !== nothing
+        persistent += BigInt(sizeof(ComplexF64)) * BigInt(nindices) * BigInt(nindices) * BigInt(length(request.zgrid))
+        request.self_energy && (persistent += BigInt(sizeof(ComplexF64)) * BigInt(nindices) * BigInt(nindices) * BigInt(length(request.zgrid)))
+    end
+    persistent <= BigInt(solver.max_bytes) ||
+        throw(CIPreflightError(:memory_budget, "Green-function sectors and outputs exceed max_bytes"))
+    remaining = BigInt(solver.max_bytes) - persistent
+    remaining > 0 || throw(CIPreflightError(:memory_budget, "Green-function resolvent has no remaining budget"))
+    remaining <= typemax(Int) ? Int(remaining) : typemax(Int)
+end
+
+const _GREENS_TERMINATION_PRECEDENCE = (:nonfinite, :memory_budget, :matvec_budget,
+    :iteration_budget, :recurrence_failure, :orthogonality, :deflation_breakdown,
+    :stagnation, :coverage)
+_greens_primary_reason(reasons) = begin
+    unique_reasons = unique(Symbol.(reasons))
+    for reason in _GREENS_TERMINATION_PRECEDENCE
+        reason in unique_reasons && return reason
+    end
+    isempty(unique_reasons) ? :greens_termination : first(unique_reasons)
+end
+
+function _greens_thermodynamic_coverage(request::CIGreensRequest)
+    isempty(request.sectors) && return :unknown
+    charges = sort([s.charge for s in request.sectors])
+    total = first(request.sectors).space.n_impurity + first(request.sectors).space.n_bath
+    charges == collect(0:total) || return :partial
+    for (i, sector) in enumerate(request.sectors)
+        selected = request.source_state_sets[i]
+        selected === nothing && size(sector.vectors, 2) == length(sector.space) || return :partial
+        selected === nothing || (length(selected) == length(sector.space) &&
+            sort(selected) == collect(1:length(sector.space))) || return :partial
+    end
+    :complete
+end
+
+function _greens_request_identity(request::CIGreensRequest, sectors=request.sectors;
+                                  indices=request.indices)
+    RequestIdentity((:greens_request, indices, request.addition, request.removal,
+        request.beta, request.mu, request.included_mu, request.zero_temperature,
+        request.zgrid, request.self_energy, request.coverage_status,
+        request.coverage_certified, request.source_state_sets,
+        Tuple(s isa CIGreensSector ? s.identity : s for s in sectors)))
+end
+
+function _greens_global_modes(sector::CIGreensSector)
+    sector.space.n_impurity + sector.space.n_bath
+end
+_greens_hamiltonian_identity(solver::CISolver, A, space) =
+    CompiledHamiltonianIdentity((GraftCIBasis.config_identity(space), A.terms,
+                                 solver.energy_convention, :ci_kernel_v1))
+
+function _greens_validate_sectors(request::CIGreensRequest, solver::CISolver,
+                                  problem::GraftImpurityProblems.ImpurityProblem)
+    sectors = request.sectors
+    nbits = _greens_global_modes(first(sectors))
+    all(_greens_global_modes(s) == nbits for s in sectors) ||
+        throw(CIPreflightError(:sector_identity, "all Green-function sectors must share global mode order"))
+    all(s -> size(s.vectors, 1) == length(s.space), sectors) ||
+        throw(CIPreflightError(:dimension, "Green-function sector vectors do not match their spaces"))
+    all(s -> s.status == :converged, sectors) ||
+        throw(CIPreflightError(:sector_status, "Green-function sectors must be residual-certified converged results"))
+    layout = GraftImpurityProblems.problem_layout(problem)
+    nimp = length(GraftImpurityFoundations.flavors(layout)); nbath = length(GraftImpurityBaths.bath_orbitals(problem.bath))
+    for sector in sectors
+        expected = ConfigSpace(nbath, nimp, solver.reference, sector.charge, solver.truncation)
+        GraftCIBasis.config_identity(expected) == GraftCIBasis.config_identity(sector.space) ||
+            throw(CIPreflightError(:sector_identity, "starting sector does not match problem ConfigSpace identity"))
+        action_ids = GraftImpurityProblems.symmetry_action_identities(problem.symmetry)
+        manifold = TargetIrrep(first(action_ids), U1Irrep(sector.charge))
+        expected_lane = _build_lane(solver, problem, manifold;
+                                    request_target=CompleteManifold())
+        expected_lane.identities.compiled_hamiltonian ==
+            CompiledHamiltonianIdentity((GraftCIBasis.config_identity(expected),
+                sector.hamiltonian.terms, solver.energy_convention, :ci_kernel_v1)) ||
+            throw(CIPreflightError(:sector_identity, "starting sector Hamiltonian does not match the problem kernel"))
+        hermiticity_certificate(sector.hamiltonian) ||
+            throw(CIPreflightError(:nonhermitian, "starting sector Hamiltonian failed exact Hermiticity certification"))
+        size(sector.hamiltonian) == (length(sector.space), length(sector.space)) ||
+            throw(CIPreflightError(:dimension, "starting sector Hamiltonian dimension mismatch"))
+        map = _CompiledHermitianMap{ComplexF64,typeof(sector.hamiltonian)}(
+            sector.hamiltonian, _greens_hamiltonian_identity(solver, sector.hamiltonian, sector.space).digest,
+            solver.action_policy)
+        residual_atol = solver.subspace_policy === nothing ? 1e-8 : solver.subspace_policy.residual_atol
+        residual_rtol = solver.subspace_policy === nothing ? 1e-8 : solver.subspace_policy.residual_rtol
+        ws = GraftCISubspaces.action_workspace(map, size(sector.vectors,2))
+        HV = zeros(ComplexF64, size(sector.vectors))
+        LinearAlgebra.mul!(HV, map, sector.vectors, 1, 0, ws)
+        residuals = [norm(view(HV,:,j) - sector.energies[j] .* view(sector.vectors,:,j)) for j in axes(HV,2)]
+        all(residuals[j] <= residual_atol + residual_rtol * max(1.0, abs(sector.energies[j])) for j in eachindex(residuals)) ||
+            throw(CIPreflightError(:sector_residual, "starting sector eigenpairs are not residual-certified"))
+    end
+    indices = isempty(request.indices) ? collect(1:nbits) : copy(request.indices)
+    isempty(indices) || (allunique(indices) && all(1 <= i <= nbits for i in indices)) ||
+        throw(CIPreflightError(:invalid_indices, "one-particle indices must be unique global mode indices"))
+    request.self_energy && indices != collect(1:nbits) &&
+        throw(CIPreflightError(:unsupported_self_energy, "self-energy requires the full impurity-plus-bath matrix"))
+    request.self_energy && request.zgrid === nothing &&
+        throw(CIPreflightError(:invalid_grid, "self-energy requires an explicit finite z grid"))
+    request.source_states === nothing || all(i -> 1 <= i <= size(first(sectors).vectors,2), request.source_states) ||
+        throw(CIPreflightError(:invalid_source_state, "source state index is outside the starting sector"))
+    indices
+end
+
+function _greens_destination(sectors, source::CIGreensSector, addition::Bool)
+    target_charge = source.charge + (addition ? 1 : -1)
+    target_charge < 0 && return nothing
+    for sector in sectors
+        sector.charge == target_charge && return sector
+    end
+    nothing
+end
+
+function _greens_adjacent_lane(solver::CISolver, problem, source::CIGreensSector, addition::Bool)
+    target_charge = source.charge + (addition ? 1 : -1)
+    total = source.space.n_impurity + source.space.n_bath
+    (target_charge < 0 || target_charge > total) && return :boundary_zero_source
+    action_ids = GraftImpurityProblems.symmetry_action_identities(problem.symmetry)
+    isempty(action_ids) && throw(CIPreflightError(:action, "problem declares no physical action"))
+    manifold = TargetIrrep(first(action_ids), U1Irrep(target_charge))
+    request_target = CompleteManifold()
+    lane = _build_lane(solver, problem, manifold; request_target=request_target)
+    # A destination lane is consumed by the resolvent map; its eigenvectors
+    # are intentionally absent from this internal view.
+    (charge=target_charge, space=lane.space, hamiltonian=lane.hamiltonian,
+     energies=[0.0], status=:converged)
+end
+
+function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
+                               solver::CISolver, problem, available_bytes::Int)
+    transitions = LehmannTransition[]
+    statuses = Symbol[]
+    source_catalog = Any[]
+    termination_reasons = Symbol[]
+    part_diagnostics = NamedTuple[]
+    for (source_index, source) in enumerate(request.sectors)
+        selected = request.source_state_sets[source_index] === nothing ?
+            collect(1:size(source.vectors,2)) : request.source_state_sets[source_index]
+        all(i -> 1 <= i <= size(source.vectors,2), selected) ||
+            throw(CIPreflightError(:invalid_source_state, "source state index is outside a starting sector"))
+        for state_index in selected
+            source_key = (source.charge, Int(state_index))
+            any(entry -> entry[1] == source_key, source_catalog) ||
+                push!(source_catalog, (source_key, source.charge, source.energies[state_index]))
+        end
+        for (addition, enabled) in ((true, request.addition), (false, request.removal))
+            enabled || continue
+            destination = _greens_destination(request.sectors, source, addition)
+            destination === nothing && (destination = _greens_adjacent_lane(solver, problem, source, addition))
+            if destination === :boundary_zero_source
+                push!(statuses, :zero_source)
+                for state_index in selected
+                    push!(part_diagnostics, (source_charge=source.charge,
+                        source_state=state_index, addition, target_charge=source.charge + (addition ? 1 : -1),
+                        source_norms=zeros(Float64, length(indices)),
+                        zero_source=trues(length(indices)), resolver_status=:zero_source))
+                end
+                continue
+            end
+            destination === nothing && (push!(statuses, :missing_adjacent_sector); continue)
+            factors_for_mode = mode -> (addition ? (Create(mode),) : (Annihilate(mode),))
+            # The adjacent projected Hamiltonian is consumed through the
+            # backend-neutral block resolvent protocol.  No destination dense
+            # matrix is materialized here.
+            scalar_type = ComplexF64
+            map = _CompiledHermitianMap{scalar_type,typeof(destination.hamiltonian)}(
+                destination.hamiltonian, _greens_hamiltonian_identity(solver, destination.hamiltonian,
+                                                                      destination.space).digest,
+                solver.action_policy)
+            GraftCISubspaces.hermiticity_certificate(map) || throw(CIPreflightError(:nonhermitian,
+                "adjacent sector Hamiltonian failed exact Hermiticity certification"))
+            p = solver.subspace_policy
+            resolver_policy = GraftCISubspaces.ResolventPolicy(
+                max_iterations=p.max_iterations, max_matvecs=p.max_matvecs,
+                max_bytes=min(p.max_bytes, available_bytes),
+                orthogonality_atol=p.orthogonality_atol,
+                orthogonality_rtol=p.orthogonality_rtol,
+                rank_reveal_atol=p.orthogonality_atol,
+                rank_reveal_rtol=p.orthogonality_rtol)
+            for state_index in selected
+                source_vector = view(source.vectors, :, state_index)
+                source_block = zeros(ComplexF64, length(destination.space), length(indices))
+                for (column, mode) in enumerate(indices)
+                    transition = try
+                        compile_transition(source.space, destination.space, factors_for_mode(mode))
+                    catch error
+                        throw(CIPreflightError(:transition, sprint(showerror, error)))
+                    end
+                    transition_workspace = action_workspace(transition, 1; policy=solver.action_policy)
+                    LinearAlgebra.mul!(view(source_block, :, column), transition, source_vector,
+                                       1, 0, transition_workspace)
+                end
+                source_norms = [norm(view(source_block, :, j)) for j in axes(source_block,2)]
+                resolved = try
+                    GraftCISubspaces.band_lanczos_resolvent(map, source_block;
+                        policy=resolver_policy, source_norms=source_norms)
+                catch error
+                    error isa GraftCISubspaces.ResolventPreflightError &&
+                        throw(CIPreflightError(:resolvent, sprint(showerror, error)))
+                    rethrow()
+                end
+                if resolved isa GraftCISubspaces.ResolventSuccess
+                    push!(statuses, :converged)
+                    push!(part_diagnostics, (source_charge=source.charge,
+                        source_state=state_index, addition,
+                        target_charge=destination.charge, source_norms,
+                        zero_source=source_norms .== 0,
+                        resolver_status=:converged,
+                        resolver_diagnostics=resolved.diagnostics))
+                    for pole in resolved.poles
+                        residue = addition ? ComplexF64.(pole.residue) :
+                            ComplexF64.(transpose(pole.residue))
+                        push!(transitions, LehmannTransition(source.charge,
+                            source.energies[state_index], destination.charge,
+                            pole.energy, residue, addition;
+                            source_state=state_index))
+                    end
+                elseif resolved isa GraftCISubspaces.ResolventTermination
+                    push!(statuses, resolved.reason)
+                    any(>(resolver_policy.rank_reveal_atol), resolved.source_norms) &&
+                        push!(termination_reasons, resolved.reason)
+                    push!(part_diagnostics, (source_charge=source.charge,
+                        source_state=state_index, addition,
+                        target_charge=destination.charge,
+                        source_norms=resolved.source_norms,
+                        zero_source=resolved.source_norms .== 0,
+                        resolver_status=resolved.reason,
+                        resolver_diagnostics=resolved.diagnostics))
+                    any(>(resolver_policy.rank_reveal_atol), resolved.source_norms) && continue
+                    # Preserve an exact zero source in the ensemble ledger.
+                    push!(transitions, LehmannTransition(source.charge,
+                        source.energies[state_index], destination.charge,
+                        first(destination.energies), zeros(ComplexF64, length(indices), length(indices)), addition;
+                        source_state=state_index))
+                end
+            end
+        end
+    end
+    transitions, Tuple(statuses), source_catalog, Tuple(termination_reasons), Tuple(part_diagnostics)
+end
+
+function _greens_h0(problem::GraftImpurityProblems.ImpurityProblem)
+    layout = GraftImpurityProblems.problem_layout(problem)
+    nimp = length(GraftImpurityFoundations.flavors(layout))
+    orbitals = GraftImpurityBaths.bath_orbitals(problem.bath)
+    nbath = length(orbitals); H = zeros(ComplexF64, nimp + nbath, nimp + nbath)
+    H[1:nimp, 1:nimp] .= ComplexF64.(problem.h_loc.matrix)
+    for q in 1:nbath
+        mode = nimp + q
+        H[mode, mode] = orbitals.energies[q]
+        block = GraftImpurityFoundations.block_names(problem.bath.partition)[orbitals.block_indices[q]]
+        block_flavors = GraftImpurityFoundations.block_flavors(problem.bath.partition, block)
+        for (local_index, flavor) in enumerate(block_flavors)
+            global_index = GraftImpurityFoundations.flavor_index(layout, flavor)
+            v = orbitals.couplings[q][local_index]
+            H[global_index, mode] += v
+            H[mode, global_index] += conj(v)
+        end
+    end
+    H
+end
+
+function _greens_sigma(values::Array{ComplexF64,3}, grid::Vector{ComplexF64}, h0::Matrix{ComplexF64})
+    n = size(values, 1); size(values, 2) == n == size(h0,1) || throw(DimensionMismatch("Green/H0 dimensions disagree"))
+    sigma = zeros(ComplexF64, n, n, length(grid)); condition = Float64[]
+    for k in eachindex(grid)
+        G = values[:, :, k]
+        singular_values = svdvals(G); isempty(singular_values) && throw(ArgumentError("empty Green matrix"))
+        minimum(singular_values) > sqrt(eps(Float64)) * max(1.0, maximum(singular_values)) ||
+            throw(ArgumentError("Green matrix is too ill-conditioned for self-energy inversion"))
+        push!(condition, cond(G))
+        sigma[:, :, k] .= grid[k] .* Matrix{ComplexF64}(I, n, n) .- h0 .- inv(G)
+    end
+    sigma, condition
+end
+
+function solve!(workspace::CIWorkspace, solver::CISolver,
+                problem::GraftImpurityProblems.ImpurityProblem,
+                request::CIGreensRequest; kwargs...)
+    isempty(kwargs) || throw(CIPreflightError(:unsupported_keyword,
+        "unsupported Green-function solve! option(s): $(join(string.(keys(kwargs)), ", "))"))
+    Base.trylock(workspace.lock) || throw(BusyWorkspaceError())
+    try
+        action_ids = GraftImpurityProblems.symmetry_action_identities(problem.symmetry)
+        isempty(action_ids) && throw(CIPreflightError(:unsupported_action, "problem declares no physical action"))
+        action_sem = GraftImpurityProblems.action_semantics(first(action_ids))
+        (action_sem isa GraftImpurityProblems.ChargeU1ActionSemantics &&
+         all(weight -> weight == 1, action_sem.generator)) ||
+            throw(CIPreflightError(:unsupported_action, "Green-function execution requires certified ChargeU1"))
+        request.self_energy && (!request.addition || !request.removal) &&
+            throw(CIPreflightError(:incomplete_coverage,
+                "self-energy requires both addition and removal Green-function parts"))
+        existing = workspace.state.snapshot
+        existing === nothing || canonical_identity(existing) == canonical_identity(problem) ||
+            throw(CIPreflightError(:snapshot_identity, "CIWorkspace snapshot identity mismatch"))
+        request.included_mu == solver.energy_convention.included_mu ||
+            throw(CIPreflightError(:energy_frame,
+                "CIGreensRequest.included_mu must match solver EnergyConvention"))
+        available_bytes = try
+            _greens_preflight_budget(solver, problem, request)
+        catch error
+            _raise_preflight(error)
+        end
+        request = try
+            _materialize_greens_sectors(solver, problem,
+                                        _reuse_greens_sectors(workspace, request, solver),
+                                        available_bytes)
+        catch error
+            if error isa _GreensSectorTermination
+                identities = (configuration_space=(),
+                              compiled_hamiltonian=CompiledHamiltonianIdentity((:greens_sector_termination, request.sectors)),
+                              solver_policy=SolverPolicyIdentity((solver.reference, solver.truncation,
+                                  solver.energy_convention, solver.action_policy, solver.subspace_policy, solver.max_iterations,
+                                  solver.max_matvecs, solver.max_bytes)),
+                                  request=_greens_request_identity(request, request.sectors))
+                result = CIGreensTermination(error.reason, LehmannPole{ComplexF64}[],
+                    :partial, identities, error.diagnostics, ())
+                previous = workspace.state
+                workspace.state = _WorkspaceState(previous.generation + 1, (), (), result, deepcopy(problem))
+                return result
+            end
+            _raise_preflight(error)
+        end
+        indices = try
+            _greens_validate_sectors(request, solver, problem)
+        catch error
+            _raise_preflight(error)
+        end
+        transitions, sector_status, source_catalog, termination_reasons, part_diagnostics = try
+            _greens_transition_set(request, indices, solver, problem, available_bytes)
+        catch error
+            _raise_preflight(error)
+        end
+        if !isempty(termination_reasons)
+            config_id = Tuple(GraftCIBasis.config_identity(s.space) for s in request.sectors)
+            policy_id = SolverPolicyIdentity((solver.reference, solver.truncation, solver.energy_convention,
+                solver.action_policy, solver.subspace_policy,
+                solver.max_iterations, solver.max_matvecs, solver.max_bytes))
+            request_id = _greens_request_identity(request, request.sectors; indices)
+            identities = (configuration_space=config_id,
+                          compiled_hamiltonian=CompiledHamiltonianIdentity((:greens_termination,
+                              Tuple(_greens_hamiltonian_identity(solver, s.hamiltonian, s.space).digest for s in request.sectors))),
+                          solver_policy=policy_id, request=request_id)
+            partial_poles = try
+                isempty(transitions) ? LehmannPole{ComplexF64}[] :
+                    accumulate_lehmann_poles(transitions; beta=request.beta,
+                        mu=request.mu, included_mu=request.included_mu,
+                        zero_temperature=request.zero_temperature,
+                        source_states=source_catalog, coverage_status=:partial).poles
+            catch
+                LehmannPole{ComplexF64}[]
+            end
+            result = CIGreensTermination(_greens_primary_reason(termination_reasons),
+                partial_poles, :partial, identities,
+                (sector_status=sector_status, termination_reasons=termination_reasons,
+                 reached_limits=unique(termination_reasons), primary_reason=_greens_primary_reason(termination_reasons),
+                 source_count=length(transitions), indices=indices,
+                 part_diagnostics=part_diagnostics), sector_status)
+            previous = workspace.state
+            workspace.state = _WorkspaceState(previous.generation + 1,
+                Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem))
+            return result
+        end
+        if isempty(transitions)
+            config_id = Tuple(GraftCIBasis.config_identity(s.space) for s in request.sectors)
+            identities = (configuration_space=config_id,
+                          compiled_hamiltonian=CompiledHamiltonianIdentity((:greens_zero_source,
+                              Tuple(_greens_hamiltonian_identity(solver, s.hamiltonian, s.space).digest for s in request.sectors))),
+                          solver_policy=SolverPolicyIdentity((solver.reference, solver.truncation, solver.energy_convention,
+                              solver.action_policy, solver.subspace_policy, solver.max_iterations,
+                              solver.max_matvecs, solver.max_bytes)),
+                          request=_greens_request_identity(request, request.sectors; indices))
+            result = CIGreensTermination(:zero_source, LehmannPole{ComplexF64}[],
+                :partial, identities,
+                (sector_status=sector_status, reached_limits=(:zero_source,),
+                 primary_reason=:zero_source, source_count=0, indices=indices,
+                 part_diagnostics=part_diagnostics), sector_status)
+            previous = workspace.state
+            workspace.state = _WorkspaceState(previous.generation + 1,
+                Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem))
+            return result
+        end
+        result = try
+            ensemble = accumulate_lehmann_poles(transitions; beta=request.beta,
+                mu=request.mu, included_mu=request.included_mu,
+                zero_temperature=request.zero_temperature,
+                source_states=source_catalog,
+                coverage_status=(request.coverage_status == :complete && request.coverage_certified &&
+                    all(status -> status in (:converged, :zero_source), sector_status) ? :complete : :partial))
+            if isempty(ensemble.poles)
+                config_id = Tuple(GraftCIBasis.config_identity(s.space) for s in request.sectors)
+                zero_ids = (configuration_space=config_id,
+                            compiled_hamiltonian=CompiledHamiltonianIdentity((:greens_zero_source,
+                                Tuple(_greens_hamiltonian_identity(solver, s.hamiltonian, s.space).digest for s in request.sectors))),
+                            solver_policy=SolverPolicyIdentity((solver.reference, solver.truncation, solver.energy_convention,
+                                solver.action_policy, solver.subspace_policy, solver.max_iterations,
+                                solver.max_matvecs, solver.max_bytes)),
+                            request=_greens_request_identity(request, request.sectors; indices))
+                zero_result = CIGreensTermination(:zero_source, LehmannPole{ComplexF64}[],
+                    :partial, zero_ids,
+                    (sector_status=sector_status, reached_limits=(:zero_source,),
+                     primary_reason=:zero_source, source_count=length(transitions),
+                     indices=indices, part_diagnostics=part_diagnostics), sector_status)
+                previous = workspace.state
+                workspace.state = _WorkspaceState(previous.generation + 1,
+                    Tuple(request.sectors), Tuple(request.sectors), zero_result, deepcopy(problem))
+                return zero_result
+            end
+            evaluated = request.zgrid === nothing ? ensemble : evaluate_lehmann(ensemble, request.zgrid)
+            green = evaluated.values
+            sigma = nothing; sigma_condition = nothing
+            if request.self_energy
+                evaluated.coverage_status == :complete ||
+                    throw(CIPreflightError(:incomplete_coverage,
+                        "self-energy requires complete addition/removal sector coverage"))
+                green === nothing && throw(ArgumentError("self-energy requires explicit Green-function values"))
+                h0 = _greens_h0(problem)
+                # The compiled one-body operator is stored in the included
+                # chemical-potential frame.  Pole positions above are in the
+                # requested frame, so shift H0 exactly once for Dyson.
+                h0 .-= (request.mu - request.included_mu) .* Matrix{ComplexF64}(I, size(h0,1), size(h0,2))
+                sigma, sigma_condition = _greens_sigma(green, request.zgrid, h0)
+            end
+            config_id = Tuple(GraftCIBasis.config_identity(s.space) for s in request.sectors)
+            ham_id = CompiledHamiltonianIdentity((:greens_hamiltonians,
+                Tuple(_greens_hamiltonian_identity(solver, s.hamiltonian, s.space).digest for s in request.sectors)))
+            policy_id = SolverPolicyIdentity((solver.reference, solver.truncation, solver.energy_convention,
+                solver.action_policy, solver.subspace_policy,
+                solver.max_iterations, solver.max_matvecs, solver.max_bytes))
+            request_id = _greens_request_identity(request, request.sectors; indices)
+            identities = (configuration_space=config_id, compiled_hamiltonian=ham_id,
+                          solver_policy=policy_id, request=request_id)
+            diagnostics = merge(evaluated.diagnostics,
+                (indices=indices, sector_status=sector_status,
+                 part_diagnostics=part_diagnostics,
+                 sigma_condition=sigma_condition, source_count=length(transitions),
+                 requested_mu=request.mu, included_mu=request.included_mu,
+                 coverage_scope=:requested_source_set,
+                 thermodynamic_coverage=_greens_thermodynamic_coverage(request)))
+            CIGreensResult(evaluated.poles, request.zgrid, green, sigma,
+                           evaluated.coverage_status, identities, diagnostics,
+                           sector_status)
+        catch error
+            error isa CIPreflightError && rethrow()
+            throw(CIPreflightError(:greens_assembly, sprint(showerror, error)))
+        end
+        previous = workspace.state
+        workspace.state = _WorkspaceState(previous.generation + 1,
+            Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem))
         result
     finally
         Base.unlock(workspace.lock)

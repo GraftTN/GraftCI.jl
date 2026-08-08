@@ -470,3 +470,5 @@ end
     bad_string = [NormalizedFermionMonomial(1.0, ("not-a-factor",))]
     @test_throws ArgumentError local_partition_report(bad_string, 2, DisabledLocalPartition())
 end
+
+include("g6_transitions.jl")

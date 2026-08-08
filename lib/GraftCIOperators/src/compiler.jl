@@ -32,6 +32,143 @@ struct CompiledHamiltonian{T,S}
     space::S
     incoming::Vector{Vector{Tuple{Int,T}}}
 end
+Base.size(A::CompiledHamiltonian) = (length(A.incoming), length(A.incoming))
+Base.size(A::CompiledHamiltonian, d::Integer) = size(A)[d]
+
+"""Matrix-free projected one-particle transition between adjacent spaces."""
+struct CompiledTransition{T,S,D}
+    factors::Tuple
+    source::S
+    destination::D
+    incoming::Vector{Vector{Tuple{Int,T}}}
+end
+
+Base.size(A::CompiledTransition) = (length(A.destination), length(A.source))
+Base.size(A::CompiledTransition, d::Integer) = size(A)[d]
+Base.eltype(::CompiledTransition{T}) where {T} = T
+
+"""Allocate a reusable destination-owned workspace for a cross-sector action."""
+function action_workspace(A::CompiledTransition{T}, block_columns::Integer=1;
+                          policy=ActionPolicy()) where {T}
+    block_columns > 0 || throw(ArgumentError("block_columns must be positive"))
+    capacity = big(size(A, 1)) * big(block_columns)
+    capacity <= typemax(Int) || throw(OverflowError("transition workspace capacity exceeds Int"))
+    ActionWorkspace(zeros(T, Int(capacity)), policy, A, nothing, ReentrantLock())
+end
+
+function compile_transition(source::ConfigSpace, destination::ConfigSpace,
+                            factors::Tuple)
+    all(factor -> factor isa Union{Create,Annihilate}, factors) ||
+        throw(ArgumentError("transition factors must be fermion create/annihilate operators"))
+    nbits = source.n_impurity + source.n_bath
+    destination.n_impurity + destination.n_bath == nbits ||
+        throw(ArgumentError("adjacent transition spaces must share global mode order"))
+    all(1 <= factor.index <= nbits for factor in factors) ||
+        throw(ArgumentError("transition factor index outside global mode order"))
+    delta = sum(factor isa Create ? 1 : -1 for factor in factors)
+    delta == destination.target_charge - source.target_charge ||
+        throw(ArgumentError("transition factors do not connect the requested charge sectors"))
+    source.n_impurity == destination.n_impurity && source.n_bath == destination.n_bath &&
+        source.reference == destination.reference ||
+        throw(ArgumentError("transition spaces must share bath reference and global orbital order"))
+    rows = [Dict{Int,Float64}() for _ in 1:length(destination)]
+    for (j, state) in enumerate(source.states)
+        output = _apply_term(configuration_bitpattern(state), factors)
+        output === nothing && continue
+        destination_state = configuration_from_bits(output[1], nbits)
+        i = GraftCIBasis.rank(destination, destination_state)
+        i == 0 && continue
+        rows[i][j] = get(rows[i], j, 0.0) + output[2]
+    end
+    incoming = [Tuple{Int,Float64}[(j, coefficient) for (j, coefficient) in sort(collect(row), by=first)
+                                    if coefficient != 0] for row in rows]
+    CompiledTransition{Float64,typeof(source),typeof(destination)}(factors, source,
+                                                                    destination, incoming)
+end
+
+function LinearAlgebra.mul!(y::AbstractVector, A::CompiledTransition,
+                            x::AbstractVector, α::Number=1, β::Number=0,
+                            workspace=nothing)
+    length(y) == size(A, 1) && length(x) == size(A, 2) || throw(DimensionMismatch("transition vector shape"))
+    Base.mightalias(y, x) && throw(ArgumentError("transition source and destination vectors overlap"))
+    isfinite(real(α)) && isfinite(imag(complex(α))) &&
+        isfinite(real(β)) && isfinite(imag(complex(β))) ||
+        throw(ArgumentError("transition alpha and beta must be finite"))
+    if workspace isa ActionWorkspace
+        workspace.operator === A || throw(ArgumentError("action workspace belongs to a different transition"))
+        Base.trylock(workspace.gate) || throw(ArgumentError("action workspace is busy"))
+        workspace.owner === nothing || (Base.unlock(workspace.gate); throw(ArgumentError("action workspace is busy")))
+        workspace.owner = current_task()
+    elseif workspace !== nothing
+        throw(ArgumentError("workspace must be nothing or ActionWorkspace"))
+    end
+    try
+      policy = workspace isa ActionWorkspace ? workspace.policy : ActionPolicy()
+      if policy.execution_mode isa ThreadedRows && policy.thread_count > 1
+        n = length(y); futures = Task[]
+        for tid in 1:policy.thread_count
+            lo = fld((tid - 1) * n, policy.thread_count) + 1
+            hi = fld(tid * n, policy.thread_count); lo > hi && continue
+            push!(futures, Base.Threads.@spawn begin
+                for i in lo:hi
+                    value = sum(coefficient * x[j] for (j, coefficient) in A.incoming[i]; init=zero(eltype(y)))
+                    y[i] = iszero(β) ? α * value : α * value + β * y[i]
+                end
+            end)
+        end
+        foreach(wait, futures)
+      else
+        for i in eachindex(y)
+            value = sum(coefficient * x[j] for (j, coefficient) in A.incoming[i]; init=zero(eltype(y)))
+            y[i] = iszero(β) ? α * value : α * value + β * y[i]
+        end
+      end
+    finally
+      if workspace isa ActionWorkspace
+        workspace.owner = nothing
+        Base.unlock(workspace.gate)
+      end
+    end
+    y
+end
+
+function LinearAlgebra.mul!(Y::AbstractMatrix, A::CompiledTransition,
+                            X::AbstractMatrix, α::Number=1, β::Number=0,
+                            workspace=nothing)
+    size(Y) == (size(A, 1), size(X, 2)) && size(X, 1) == size(A, 2) ||
+        throw(DimensionMismatch("transition block shape"))
+    Base.mightalias(Y, X) && throw(ArgumentError("transition source and destination blocks overlap"))
+    if workspace isa ActionWorkspace
+        workspace.operator === A || throw(ArgumentError("action workspace belongs to a different transition"))
+        size(workspace.scratch, 1) >= size(A, 1) * size(X, 2) ||
+            throw(DimensionMismatch("transition workspace has insufficient block capacity"))
+    elseif workspace !== nothing
+        throw(ArgumentError("workspace must be nothing or ActionWorkspace"))
+    end
+    for column in axes(X, 2)
+        LinearAlgebra.mul!(view(Y, :, column), A, view(X, :, column), α, β, workspace)
+    end
+    Y
+end
+
+transition_workspace_bytes(A::CompiledTransition, columns::Integer=1) = begin
+    columns > 0 || throw(ArgumentError("transition workspace columns must be positive"))
+    BigInt(sizeof(ComplexF64)) * BigInt(size(A, 1)) * BigInt(columns)
+end
+transition_identity(A::CompiledTransition) =
+    (source=GraftCIBasis.config_identity(A.source), destination=GraftCIBasis.config_identity(A.destination),
+     factors=A.factors, version=:projected_transition_v1)
+
+function transition_source_norms(A::CompiledTransition, X::AbstractMatrix)
+    size(X, 1) == size(A, 2) || throw(DimensionMismatch("transition source block shape"))
+    norms = Float64[]
+    for j in axes(X, 2)
+        y = zeros(ComplexF64, size(A, 1))
+        LinearAlgebra.mul!(y, A, view(X, :, j))
+        push!(norms, norm(y))
+    end
+    norms
+end
 function action_workspace(A::CompiledHamiltonian{T}, block_columns::Integer=1; policy=ActionPolicy()) where {T}
     block_columns > 0 || throw(ArgumentError("block_columns must be positive"))
     capacity_big = big(length(A.incoming)) * big(block_columns)
@@ -81,7 +218,7 @@ function _gather!(y::AbstractVector, A::CompiledHamiltonian, x::AbstractVector, 
             push!(futures, Base.Threads.@spawn begin
                 for i in lo:hi
                     value = zero(eltype(y)); for (j, coefficient) in A.incoming[i]; value += coefficient * x[j]; end
-                    y[i] = α * value + β * y[i]
+                    y[i] = iszero(β) ? α * value : α * value + β * y[i]
                 end
             end)
         end
@@ -89,12 +226,12 @@ function _gather!(y::AbstractVector, A::CompiledHamiltonian, x::AbstractVector, 
     elseif policy.execution_mode isa ThreadedRows
         for i in rows
             value = zero(eltype(y)); for (j, coefficient) in A.incoming[i]; value += coefficient * x[j]; end
-            y[i] = α * value + β * y[i]
+            y[i] = iszero(β) ? α * value : α * value + β * y[i]
         end
     else
         for i in rows
             value = zero(eltype(y)); for (j, coefficient) in A.incoming[i]; value += coefficient * x[j]; end
-            y[i] = α * value + β * y[i]
+                    y[i] = iszero(β) ? α * value : α * value + β * y[i]
         end
     end
     y
