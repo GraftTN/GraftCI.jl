@@ -21,6 +21,8 @@ GraftCIBasis = {path = "../GraftCIBasis"}
 GraftCIOperators = {path = "../GraftCIOperators"}
 GraftCISubspaces = {path = "../GraftCISubspaces"}
 GraftCIEnsembles = {path = "../GraftCIEnsembles"}
+GraftFoundation = {url = "https://github.com/GraftTN/Graft.jl.git", rev = "e72fc29b58b518945fe21a3786cab39bf31a6e29", subdir = "lib/GraftFoundation"}
+GraftSymbolic = {url = "https://github.com/GraftTN/Graft.jl.git", rev = "e72fc29b58b518945fe21a3786cab39bf31a6e29", subdir = "lib/GraftSymbolic"}
 GraftImpurityBaths = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityBaths"}
 GraftImpurityFoundations = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityFoundations"}
 GraftImpurityInteractions = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityInteractions"}
@@ -28,3 +30,11 @@ GraftImpurityProblems = {url = "https://github.com/GraftTN/GraftImpurity.jl.git"
 
 [compat]
 julia = "1.11"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+GraftFoundation = "b817f51d-645c-48d5-8696-150514b96021"
+GraftSymbolic = "923ebbca-7fce-40e7-998b-8b588cdf2371"
+
+[targets]
+test = ["Test", "GraftFoundation", "GraftSymbolic"]

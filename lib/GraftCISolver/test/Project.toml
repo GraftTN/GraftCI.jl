@@ -1,0 +1,30 @@
+[deps]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+GraftCISolver = "bdcf6cc9-89e0-4aa5-b228-21b7c2b4a9b5"
+GraftCIBasis = "e82b2cd8-15fa-4546-b230-16fdcda9887a"
+GraftCIOperators = "8a50ab26-0a58-48cf-b48d-014c218ce337"
+GraftCISubspaces = "10762cef-8558-4804-b9cc-daf141fb7b5e"
+GraftCIEnsembles = "a74a9907-389e-4735-8921-285df38655ed"
+GraftFoundation = "b817f51d-645c-48d5-8696-150514b96021"
+GraftSymbolic = "923ebbca-7fce-40e7-998b-8b588cdf2371"
+GraftImpurityBaths = "5c03999c-56bc-4780-9d5e-8bfeabf3ad62"
+GraftImpurityFoundations = "3c703997-107e-47af-a3a4-2068413d67cf"
+GraftImpurityInteractions = "ff38f452-5450-47a1-bb7b-3484d76418db"
+GraftImpurityProblems = "72127451-eddd-47b0-aca9-ed50881d020e"
+
+[sources]
+GraftCISolver = {path = ".."}
+GraftCIBasis = {path = "../../GraftCIBasis"}
+GraftCIOperators = {path = "../../GraftCIOperators"}
+GraftCISubspaces = {path = "../../GraftCISubspaces"}
+GraftCIEnsembles = {path = "../../GraftCIEnsembles"}
+GraftFoundation = {url = "https://github.com/GraftTN/Graft.jl.git", rev = "e72fc29b58b518945fe21a3786cab39bf31a6e29", subdir = "lib/GraftFoundation"}
+GraftSymbolic = {url = "https://github.com/GraftTN/Graft.jl.git", rev = "e72fc29b58b518945fe21a3786cab39bf31a6e29", subdir = "lib/GraftSymbolic"}
+GraftImpurityBaths = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityBaths"}
+GraftImpurityFoundations = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityFoundations"}
+GraftImpurityInteractions = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityInteractions"}
+GraftImpurityProblems = {url = "https://github.com/GraftTN/GraftImpurity.jl.git", rev = "000deac196b252319dc6f3bf8dad4e4e0db75046", subdir = "lib/GraftImpurityProblems"}
+
+[compat]
+julia = "1.11"

@@ -200,6 +200,16 @@ function _clusters(values::AbstractVector, residuals::AbstractVector, policy)
     sort!(collect(Base.values(groups)); by=first)
 end
 
+function _guard_separated(clusters, nev::Int, guard_roots::Int, total::Int)
+    guard_roots == 0 && return true
+    total >= nev + guard_roots || return false
+    boundary = findfirst(cluster -> nev in cluster, clusters)
+    boundary === nothing && return false
+    boundary_cluster = clusters[boundary]
+    all(index -> index <= nev, boundary_cluster) || return false
+    any(any(index -> index > nev, cluster) for cluster in clusters[(boundary + 1):end])
+end
+
 function _termination(reason, diag; values=Float64[], vectors=nothing, residuals=Float64[],
                       iterations=0, matvecs=0, T=Float64, statuses=(:failed,:uncertified,:ambiguous,:not_requested))
     diag = hasproperty(diag, :reached_limits) ? diag : merge(diag, (reached_limits=(reason,), primary_reason=reason))
@@ -315,9 +325,7 @@ function _solve_krylovkit(A::AbstractHermitianLinearMap{T}; nev::Int, policy,
         iterations=info_diag.numiter, matvecs=ops[], T=T)
     rs = [norm(AX[:,j] - θ[j] * V[:,j]) for j in 1:take]
     kk_clusters = _clusters(θ[1:take], rs, policy)
-    guard_ok = guard_roots == 0 ||
-               (length(kk_clusters) > 1 && all(i <= nev for i in kk_clusters[1]) &&
-                any(any(i > nev for i in c) for c in kk_clusters[2:end]))
+    guard_ok = _guard_separated(kk_clusters, nev, guard_roots, take)
     guard_ok || return _termination(:ambiguous_returned_boundary,
         (backend=:krylovkit, clusters=kk_clusters, info=info_diag);
         values=θ, vectors=V[:,1:take], residuals=rs,
@@ -327,7 +335,8 @@ function _solve_krylovkit(A::AbstractHermitianLinearMap{T}; nev::Int, policy,
                             values=θ, vectors=V[:,1:take], residuals=rs,
                             iterations=policy.max_iterations, matvecs=ops[], T=T)
     _success(θ[1:nev], V[:,1:nev], rs[1:nev], info_diag.numiter, ops[],
-             (backend=:krylovkit, info=info_diag, reached_limits=()),
+             (backend=:krylovkit, info=info_diag, reached_limits=(),
+              all_values=θ[1:take], all_vectors=V[:,1:take], all_residuals=rs),
              boundary=(guard_roots > 0 ? :closed : :ambiguous))
 end
 
@@ -335,7 +344,8 @@ end
 function solve_subspace(A::AbstractHermitianLinearMap{T}; nev::Integer=1,
                         policy::SubspaceIterationPolicy=SubspaceIterationPolicy(),
                         initial_subspace=nothing, guard_roots::Integer=0,
-                        backend=NativeSubspaceBackend(), target=nothing) where {T<:Number}
+                        backend=NativeSubspaceBackend(), target=nothing,
+                        fill_missing_rank::Union{Nothing,Bool}=nothing) where {T<:Number}
     n = size(A, 1)
     if target isa CompleteManifold
         throw(UnsupportedCapability(:complete_manifold, "zero-diagonalization manifold projector is owned by GraftCIEnsembles"))
@@ -343,16 +353,19 @@ function solve_subspace(A::AbstractHermitianLinearMap{T}; nev::Integer=1,
         throw(UnsupportedCapability(:below_target, "energy-window target is owned by GraftCIEnsembles"))
     end
     if target isa Lowest
-        nev = target.k; guard_roots = target.guard_roots
+        nev = target.roots; guard_roots = target.guard_roots
     elseif target isa Below
         nev = target.max_returned_roots; guard_roots = target.guard_roots
     end
-    target_key = target isa Lowest ? (1, target.k, target.guard_roots) :
-                 target isa Below ? (2, target.cutoff, target.max_returned_roots, target.guard_roots) :
+    target_key = target isa Lowest ? (1, target.roots, target.guard_roots) :
+                 target isa Below ? (2, target.cutoff, target.max_returned_roots, target.guard_roots, target.coordinate, target.chemical_potential) :
                  target isa CompleteManifold ? (3,) : (0, Int(nev), Int(guard_roots))
     size(A, 2) == n || throw(SubspacePreflightError(:dimension, "Hermitian map must be square"))
     nev > 0 || throw(SubspacePreflightError(:invalid_target, "nev must be positive"))
     guard_roots >= 0 || throw(SubspacePreflightError(:invalid_target, "guard_roots must be nonnegative"))
+    initial_subspace === nothing || fill_missing_rank !== false ||
+        size(initial_subspace, 2) >= nev + guard_roots ||
+        throw(InvalidInitialSubspace("initial subspace does not cover requested roots and guards"))
     nev + guard_roots <= n || return _termination(:requested_roots_unavailable,
         (requested=Int(nev), available=n); T=T)
     if policy.locking_policy isa SoftClusterLock && policy.restart_keep < nev + guard_roots
@@ -400,8 +413,15 @@ function solve_subspace(A::AbstractHermitianLinearMap{T}; nev::Integer=1,
         Q0
     end
     size(Q, 2) > 0 || return _termination(:rank_collapse, (rank=0,); T=T)
-    if initial_subspace === nothing || rank_deficient_start
-        Q = _append_orthogonal(Q, _complement_block(A, Q, min(policy.block_size, n - size(Q,2)), policy, 1; target=target_key), policy)
+    rank_deficient_start && fill_missing_rank === false &&
+        throw(InvalidInitialSubspace("initial subspace is rank deficient"))
+    required_start_rank = min(n, nev + guard_roots)
+    if initial_subspace === nothing || (rank_deficient_start && fill_missing_rank !== false) ||
+       (fill_missing_rank === true && size(Q, 2) < required_start_rank)
+        requested = initial_subspace === nothing ? policy.block_size :
+            max(policy.block_size, required_start_rank - size(Q, 2))
+        need = min(requested, n - size(Q, 2))
+        Q = _append_orthogonal(Q, _complement_block(A, Q, need, policy, 1; target=target_key), policy)
     end
     Q = Q[:, 1:min(size(Q,2), policy.max_subspace)]
     iterations = 0; matvecs = 0; restarts = 0; denominator_clamps = 0; rank_losses = 0
@@ -480,8 +500,10 @@ function solve_subspace(A::AbstractHermitianLinearMap{T}; nev::Integer=1,
                                 matvecs=matvecs, T=T)
         end
         if matvecs + take > policy.max_matvecs
+            limits = iterations >= policy.max_iterations ? (:matvec_budget, :iteration_budget) : (:matvec_budget,)
             diag=(matvecs=matvecs, iterations=iterations, restarts=restarts,
-                  denominator_clamps=denominator_clamps, rank_losses=rank_losses)
+                  denominator_clamps=denominator_clamps, rank_losses=rank_losses,
+                  reached_limits=limits)
             return _termination(:matvec_budget, diag; values=last_values, vectors=last_vectors,
                                 residuals=last_residuals, iterations=iterations, matvecs=matvecs, T=T)
         end
@@ -536,10 +558,8 @@ function solve_subspace(A::AbstractHermitianLinearMap{T}; nev::Integer=1,
             combined_vectors = combined_vectors[:, combined_order]
             combined_residuals = combined_residuals[combined_order]
             clusters = _clusters(combined_values, combined_residuals, policy)
-            guard_separated = guard_roots == 0 ||
-                (length(clusters) > 1 && all(i <= nev for i in clusters[1]) &&
-                 any(any(i > nev for i in c) for c in clusters[2:end]) &&
-                 length(combined_values) >= nev + guard_roots)
+            guard_separated = _guard_separated(clusters, nev, guard_roots,
+                                               length(combined_values))
             if guard_roots > 0 && !guard_separated
                 diag=(restarts=restarts, denominator_clamps=denominator_clamps,
                       rank_losses=rank_losses, clusters=clusters, matvecs=matvecs,
@@ -578,7 +598,9 @@ function solve_subspace(A::AbstractHermitianLinearMap{T}; nev::Integer=1,
                   locks=size(locked,2), locked_values=locked_values,
                   locked_vectors=locked,
                   locked_residuals=locked_residuals,
-                  clusters=clusters, matvecs=matvecs, iterations=iterations)
+                  clusters=clusters, matvecs=matvecs, iterations=iterations,
+                  all_values=combined_values, all_vectors=combined_vectors,
+                  all_residuals=combined_residuals)
             return _success(vals, vecs, rs, iterations, matvecs, diag; boundary=boundary, crosscheck=cross)
         end
         η = isempty(rall[1:min(take, length(rall))]) ? Inf : maximum(rall[1:min(take, length(rall))])

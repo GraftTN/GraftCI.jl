@@ -1,0 +1,14 @@
+[deps]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+GraftCIEnsembles = "a74a9907-389e-4735-8921-285df38655ed"
+GraftCIBasis = "e82b2cd8-15fa-4546-b230-16fdcda9887a"
+GraftCISubspaces = "10762cef-8558-4804-b9cc-daf141fb7b5e"
+
+[sources]
+GraftCIEnsembles = {path = ".."}
+GraftCIBasis = {path = "../../GraftCIBasis"}
+GraftCISubspaces = {path = "../../GraftCISubspaces"}
+
+[compat]
+julia = "1.11"

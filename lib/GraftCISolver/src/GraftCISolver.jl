@@ -3,18 +3,26 @@ using LinearAlgebra
 using SHA
 using GraftCIBasis
 using GraftCIOperators
-using GraftCISubspaces
+import GraftCISubspaces
 using GraftCIEnsembles
-using GraftImpurityFoundations
-using GraftImpurityProblems
-using GraftImpurityInteractions
-using GraftImpurityBaths
+import GraftImpurityFoundations
+import GraftImpurityProblems
+import GraftImpurityInteractions
+import GraftImpurityBaths
+using GraftImpurityFoundations: AbstractImpuritySolver,
+    AbstractImpurityWorkspace, AbstractImpuritySolveRequest,
+    AbstractImpuritySolveResult, AbstractImpurityInteraction
 import GraftImpurityFoundations: solve!
+include("audit.jl")
 include("api.jl")
 export AbstractImpuritySolver, AbstractImpurityWorkspace, AbstractImpuritySolveRequest,
     AbstractImpuritySolveResult, CISolver, CIWorkspace, CISolveRequest,
-    CIRitzSolveResult, CIManifoldResult, CINonconvergedResult, CIScanResult,
+    AbstractCISolveResult, CIRitzSolveResult, CIManifoldResult, CINonconvergedResult, CIScanResult,
     TargetIrrep, U1Irrep, IrrepScan, Lowest, Below, CompleteManifold,
+    ConfigurationSpaceIdentity, CompiledHamiltonianIdentity,
+    SolverPolicyIdentity, RequestIdentity,
     CIGreensRequest, CIGreensResult, solve!, EnergyConvention, kappa, canonical_identity,
-    BusyWorkspaceError
+    BusyWorkspaceError, CIPreflightError, normalized_ci_monomials, AIMSymmetryCertificate, SpinPairing,
+    audit_aim_symmetry, spin_diagnostic, BathLiftReport, FullAIMActionAudit,
+    bath_lift_report, full_aim_action_audit, audit_impurity_action
 end

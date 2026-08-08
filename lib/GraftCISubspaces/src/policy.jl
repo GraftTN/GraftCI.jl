@@ -118,23 +118,41 @@ function SubspaceIterationPolicy(; block_size=2, max_subspace=16, restart_keep=4
 end
 
 struct Lowest
-    k::Int
+    roots::Int
     guard_roots::Int
-    function Lowest(k::Integer; guard_roots::Integer=0)
-        k > 0 && guard_roots >= 0 || throw(ArgumentError("invalid Lowest target"))
-        new(Int(k), Int(guard_roots))
+    function Lowest(roots::Integer; guard_roots::Integer=0)
+        roots > 0 && guard_roots >= 0 || throw(ArgumentError("invalid Lowest target"))
+        new(Int(roots), Int(guard_roots))
     end
 end
+Base.getproperty(target::Lowest, name::Symbol) = name === :k ? getfield(target, :roots) : getfield(target, name)
+Base.propertynames(::Lowest, private::Bool=false) = (:roots, :k, :guard_roots)
 struct Below
     cutoff::Float64
     max_returned_roots::Int
     guard_roots::Int
-    function Below(cutoff::Real; max_returned_roots::Integer=1, guard_roots::Integer=0)
+    coordinate::Symbol
+    chemical_potential::Union{Nothing,Float64}
+    function Below(cutoff::Real; max_returned_roots::Integer=1, guard_roots::Integer=0,
+                   coordinate::Symbol=:compiled, mu=nothing)
         isfinite(Float64(cutoff)) && max_returned_roots > 0 && guard_roots >= 0 || throw(ArgumentError("invalid Below target"))
-        new(Float64(cutoff), Int(max_returned_roots), Int(guard_roots))
+        coordinate in (:compiled, :grand) || throw(ArgumentError("coordinate must be :compiled or :grand"))
+        μ = mu === nothing ? nothing : Float64(mu)
+        μ === nothing || isfinite(μ) || throw(ArgumentError("grand-energy chemical potential must be finite"))
+        new(Float64(cutoff), Int(max_returned_roots), Int(guard_roots), coordinate, μ)
     end
 end
-struct CompleteManifold end
+Base.getproperty(target::Below, name::Symbol) =
+    name === :mu ? getfield(target, :chemical_potential) : getfield(target, name)
+Base.propertynames(::Below, private::Bool=false) =
+    (:cutoff, :max_returned_roots, :guard_roots, :coordinate, :chemical_potential, :mu)
+Below(cutoff::Real, max_returned_roots::Integer; kwargs...) = Below(cutoff; max_returned_roots, kwargs...)
+struct CompleteManifold
+    function CompleteManifold(; guard_roots=0)
+        guard_roots == 0 || throw(ArgumentError("CompleteManifold does not accept guard roots"))
+        new()
+    end
+end
 
 struct SubspaceSuccess{T}
     values::Vector{Float64}
