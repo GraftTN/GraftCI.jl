@@ -27,6 +27,7 @@ struct BathReference
         new(Tuple(Bool.(occupied)), mu, a, r, tie_policy, ties)
     end
 end
+canonical_bytes(x::BathReference) = canonical_bytes((:BathReference, x.occupied, x.mu_ref, x.atol, x.rtol, x.tie_policy, x.tie_occupations))
 
 struct RejectTie end
 struct ExplicitTieOccupations
@@ -151,12 +152,12 @@ function _subset_combinations(n::Int, k::Int)
     sort!(out, by=s -> _colex_rank(s))
     out
 end
-_colex_rank(s::Vector{Int}) = sum(_checked_binom(x - 1, j) for (j, x) in enumerate(s))
+_colex_rank(s::Vector{Int}) = sum((_checked_binom(x - 1, j) for (j, x) in enumerate(s)); init=0)
 
 function _setbit!(bits::BigInt, i::Int)
     bits | (big(1) << (i - 1))
 end
-function _state_from_parts(nimp::Int, ref, holes::Vector{Int}, particles::Vector{Int}, impurity::Vector{Int})
+function _state_from_parts(nimp::Int, ref, holes, particles, impurity)
     bits = big(0)
     for q in eachindex(ref)
         ref[q] && (bits = _setbit!(bits, nimp + q))
@@ -178,6 +179,7 @@ function ConfigSpace(n_bath::Integer, n_impurity::Integer, reference::BathRefere
     nb, ni, N = Int(n_bath), Int(n_impurity), Int(target_charge)
     nb == length(reference.occupied) || throw(ArgumentError("BathReference length mismatch"))
     nb >= 0 && ni >= 0 || throw(ArgumentError("mode counts must be nonnegative"))
+    nb <= typemax(Int) - ni || throw(OverflowError("mode count addition exceeds Int"))
     0 <= N <= nb + ni || throw(ArgumentError("target charge outside physical range"))
     effective = policy isa StrictChargeTransfer ? StrictChargeTransfer(min(policy.max_order, nb)) : RectangularChargeTransfer(min(policy.max_holes, nb), min(policy.max_particles, nb))
     occinds = findall(reference.occupied); empinds = findall(!, reference.occupied)
@@ -225,12 +227,91 @@ function unrank(space::ConfigSpace, i::Int)
     1 <= i <= length(space) || throw(BoundsError(space, i)); space.states[i]
 end
 
-const SortedRanker = ConfigSpace
-const ProductCombinadicRanker = ConfigSpace
+struct SortedRanker{S<:ConfigSpace}
+    space::S
+end
+struct ProductCombinadicRanker{S<:ConfigSpace}
+    space::S
+end
+dimension(r::Union{SortedRanker,ProductCombinadicRanker}) = dimension(r.space)
+config_identity(r::Union{SortedRanker,ProductCombinadicRanker}) = config_identity(r.space)
+unrank(r::Union{SortedRanker,ProductCombinadicRanker}, i::Int) = unrank(r.space, i)
+function rank(r::SortedRanker, state::FermionConfiguration)
+    state.nbits == r.space.n_bath + r.space.n_impurity || return 0
+    for (i, candidate) in enumerate(r.space.states)
+        candidate == state && return i
+    end
+    0
+end
+rank(r::SortedRanker, bits::Integer) = rank(r, _config_from_bits(bits, r.space.n_bath + r.space.n_impurity))
+
+function _product_rank(r::ProductCombinadicRanker, state::FermionConfiguration)
+    s = r.space; bits = _bits(state); ni, nb = s.n_impurity, s.n_bath
+    state.nbits == ni + nb || return 0
+    holes = Int[]; particles = Int[]; impurity = Int[]
+    for a in 1:ni
+        ((bits >> (a - 1)) & 1) == 1 && push!(impurity, a)
+    end
+    occ = findall(s.reference.occupied); emp = findall(!, s.reference.occupied)
+    for (j, q) in enumerate(occ)
+        ((bits >> (ni + q - 1)) & 1) == 0 && push!(holes, j)
+    end
+    for (j, q) in enumerate(emp)
+        ((bits >> (ni + q - 1)) & 1) == 1 && push!(particles, j)
+    end
+    nh, np, nf = length(holes), length(particles), length(impurity)
+    block = findfirst(b -> b.nh == nh && b.np == np && b.nf == nf, s.blocks)
+    block === nothing && return 0
+    b = s.blocks[block]; rh, rp, rf = _colex_rank(holes), _colex_rank(particles), _colex_rank(impurity)
+    b.offset + rh * b.particle_dim * b.impurity_dim + rp * b.impurity_dim + rf + 1
+end
+rank(r::ProductCombinadicRanker, state::FermionConfiguration) = _product_rank(r, state)
+rank(r::ProductCombinadicRanker, bits::Integer) = rank(r, _config_from_bits(bits, r.space.n_bath + r.space.n_impurity))
+tryrank(r::Union{SortedRanker,ProductCombinadicRanker}, state) = begin x = rank(r, state); x == 0 ? nothing : x end
+
+struct ProductAdditiveRanker
+    weights::Vector{Int}
+    counts::Dict{Tuple{Int,Int},Int}
+    function ProductAdditiveRanker(weights::AbstractVector{<:Integer})
+        ws = Int.(weights); isempty(ws) && throw(ArgumentError("weights cannot be empty"))
+        d = Dict{Tuple{Int,Int},Int}((0, 0) => 1)
+        for w in ws
+            next = copy(d)
+            for ((k, q), value) in d
+                updated = big(get(next, (k + 1, q + w), 0)) + value
+                updated <= typemax(Int) || throw(OverflowError("additive count exceeds Int"))
+                next[(k + 1, q + w)] = Int(updated)
+            end
+            d = next
+        end
+        new(ws, d)
+    end
+end
+ProductAdditiveRanker(weights::AbstractVector{<:AbstractFloat}) = throw(ArgumentError("additive action weights must be exact integers"))
+charge_dimension(r::ProductAdditiveRanker, k::Integer, q::Integer) = get(r.counts, (Int(k), Int(q)), 0)
+function charge_rank(r::ProductAdditiveRanker, subset::AbstractVector{<:Integer})
+    inds = sort(Int.(subset)); k = length(inds)
+    all(1 <= i <= length(r.weights) for i in inds) && allunique(inds) || throw(ArgumentError("subset contains invalid or duplicate indices"))
+    q = sum(r.weights[inds]); charge_dimension(r, k, q) == 0 && throw(ArgumentError("subset charge is not represented"))
+    rank = 0
+    for i in 1:length(r.weights)
+        i in inds && continue
+        # Count lexicographically earlier choices using the exact suffix DP.
+    end
+    # Canonical colex order among fixed (k,q) subsets is obtained by filtering
+    # the independent combination enumeration; it is intentionally simple.
+    candidates = [s for s in _subset_combinations(length(r.weights), k) if sum(r.weights[s]) == q]
+    pos = findfirst(==(inds), candidates); pos === nothing ? throw(ArgumentError("invalid subset")) : pos - 1
+end
+charge_unrank(r::ProductAdditiveRanker, k::Integer, q::Integer, zero_rank::Integer) = begin
+    c = [s for s in _subset_combinations(length(r.weights), Int(k)) if sum(r.weights[s]) == q]
+    0 <= zero_rank < length(c) || throw(BoundsError()); c[Int(zero_rank) + 1]
+end
 
 function full_fock_configuration(nbits::Int, occupied::AbstractVector{<:Integer})
     bits = big(0)
     for i in occupied
+        1 <= i <= nbits || throw(ArgumentError("occupied orbital outside nbits"))
         bits |= big(1) << (i - 1)
     end
     _config_from_bits(bits, nbits)

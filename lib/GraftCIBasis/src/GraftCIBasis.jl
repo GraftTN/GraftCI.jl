@@ -15,6 +15,9 @@ export AbstractFiniteFactorSpace, AbstractFiniteFactorOperator,
     RejectTie, EnergyConvention, fermi_reference, ProductCombinadicRanker,
     SortedRanker, rank, unrank, tryrank, dimension, configurations,
     config_identity, ConfigurationSpaceIdentity, BlockInfo, block_infos,
-    full_fock_configuration, canonical_bytes, canonical_digest
+    full_fock_configuration, canonical_bytes, canonical_digest, RadixFactorSpace,
+    DenseFactorOperator, ProductAdditiveRanker, charge_dimension, charge_rank,
+    configuration_bitpattern, configuration_from_bits,
+    charge_unrank
 
 end

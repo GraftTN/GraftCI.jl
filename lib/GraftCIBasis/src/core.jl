@@ -25,16 +25,20 @@ struct FermionConfiguration{W<:Unsigned}
     end
 end
 
-"Canonical, process-independent encoding for persistent identities."
-canonical_bytes(x::Nothing) = UInt8[0]
-canonical_bytes(x::Bool) = UInt8[1, x ? 1 : 0]
-canonical_bytes(x::Integer) = Vector{UInt8}(codeunits(string(x, base=10)))
-canonical_bytes(x::AbstractFloat) = Vector{UInt8}(codeunits(string(reinterpret(UInt64, Float64(x)), base=16, pad=16)))
-canonical_bytes(x::Symbol) = canonical_bytes(String(x))
-canonical_bytes(x::AbstractString) = collect(codeunits(x))
-canonical_bytes(x::Tuple) = reduce(vcat, (canonical_bytes(y) for y in x); init=UInt8[])
-canonical_bytes(x::AbstractVector) = reduce(vcat, (canonical_bytes(y) for y in x); init=UInt8[])
-canonical_bytes(x) = canonical_bytes(string(x))
+"Canonical, process-independent, tagged and length-delimited encoding."
+function _frame(tag::UInt8, payload::Vector{UInt8})
+    n = UInt64(length(payload)); [tag; [UInt8((n >> (8i)) & 0xff) for i in 0:7]; payload]
+end
+canonical_bytes(x::Nothing) = _frame(0x00, UInt8[])
+canonical_bytes(x::Bool) = _frame(0x01, UInt8[x ? 1 : 0])
+canonical_bytes(x::Integer) = _frame(0x02, collect(codeunits(string(x, base=10))))
+canonical_bytes(x::AbstractFloat) = _frame(0x03, [UInt8((reinterpret(UInt64, Float64(x)) >> (8i)) & 0xff) for i in 0:7])
+canonical_bytes(x::Complex) = _frame(0x08, vcat(canonical_bytes(real(x)), canonical_bytes(imag(x))))
+canonical_bytes(x::Symbol) = _frame(0x04, canonical_bytes(String(x)))
+canonical_bytes(x::AbstractString) = _frame(0x05, collect(codeunits(x)))
+canonical_bytes(x::Tuple) = _frame(0x06, reduce(vcat, (canonical_bytes(y) for y in x); init=UInt8[]))
+canonical_bytes(x::AbstractVector) = _frame(0x07, reduce(vcat, (canonical_bytes(y) for y in x); init=UInt8[]))
+canonical_bytes(x) = throw(ArgumentError("unsupported value in canonical identity encoding: $(typeof(x))"))
 canonical_digest(x) = bytes2hex(sha256(canonical_bytes(x)))
 
 Base.:(==)(a::FermionConfiguration, b::FermionConfiguration) = a.nbits == b.nbits && a.words == b.words
@@ -49,6 +53,8 @@ end
 function _config_from_bits(bits::Integer, nbits::Int)
     nbits >= 0 || throw(ArgumentError("negative nbits"))
     bits >= 0 || throw(ArgumentError("negative bits"))
+    nbits <= 0 && bits != 0 && throw(ArgumentError("bits set for zero-mode configuration"))
+    nbits > 0 && (bits >> nbits) != 0 && throw(ArgumentError("bits above nbits set"))
     W = UInt64
     nwords = cld(nbits, sizeof(W) * 8)
     mask = (big(1) << 64) - 1
@@ -56,7 +62,11 @@ function _config_from_bits(bits::Integer, nbits::Int)
     FermionConfiguration(vals, nbits)
 end
 
+"Build a checked immutable configuration from a nonnegative bit pattern."
+configuration_from_bits(bits::Integer, nbits::Integer) = _config_from_bits(bits, Int(nbits))
+
 function _bits(c::FermionConfiguration)
+    isempty(c.words) && return big(0)
     out = big(0)
     width = sizeof(eltype(c.words)) * 8
     for (j, word) in enumerate(c.words)
@@ -64,3 +74,6 @@ function _bits(c::FermionConfiguration)
     end
     out
 end
+
+"Return the exact multiword bit pattern of a configuration."
+configuration_bitpattern(c::FermionConfiguration) = _bits(c)
