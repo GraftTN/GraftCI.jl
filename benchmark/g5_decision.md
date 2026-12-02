@@ -70,10 +70,9 @@ overlapping intervals are `inconclusive`.
 ## Handoff decision
 
 No production default or successor plan is justified by this bounded run.
-The ranker result is explicitly lookup-only: current
-`compile_hamiltonian` uses `ConfigSpace` dictionary membership, so a ranker
-microbenchmark cannot support an end-to-end action claim; it is also slower on
-the small fixture.  Threaded gather is faster for one medium fixture at two
+The ranker result is explicitly lookup-only, so a ranker microbenchmark
+cannot support an end-to-end action claim; it is also slower on the small
+fixture.  Threaded gather is faster for one medium fixture at two
 threads but regresses badly on the small fixture, and the four-thread interval
 is inconclusive.  KrylovKit is much faster on this one dense-64 fixture, but
 that is one workload, with a restricted capability contract, and does not

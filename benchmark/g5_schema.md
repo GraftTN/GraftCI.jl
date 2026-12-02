@@ -63,6 +63,5 @@ The correctness object is family-specific:
 The harness only compares variants that pass correctness preflight.  A
 missing thread count or unavailable backend is emitted as `unsupported`; it
 does not enter a speed ratio.  The ranker benchmark is explicitly a lookup
-benchmark: current `compile_hamiltonian` uses `ConfigSpace`'s dictionary
-membership path, so ranker timings cannot be promoted to an end-to-end action
+benchmark, so ranker timings cannot be promoted to an end-to-end action
 optimization claim.

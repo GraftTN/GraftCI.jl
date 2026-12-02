@@ -262,7 +262,7 @@ function rank_records!(io, run_id, workloads)
                                    "states_checked" => length(w.indices),
                                    "production_path" => "lookup_only"),
             "status" => exact ? "pass" : "failed", "decision" => decision(ci),
-            "notes" => "compile_hamiltonian uses ConfigSpace dictionary rank; no end-to-end claim")
+            "notes" => "lookup-only benchmark; no end-to-end claim")
         emit(io, summary)
         summaries[w.id] = summary
     end
