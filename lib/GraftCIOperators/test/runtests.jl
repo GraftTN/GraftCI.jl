@@ -471,4 +471,74 @@ end
     @test_throws ArgumentError local_partition_report(bad_string, 2, DisabledLocalPartition())
 end
 
+@testset "G2 word-level compiler: truncated multiword spaces and thread-count invariance" begin
+    # Bath levels, impurity-bath hybridization, and impurity two-body terms on
+    # top of the generated impurity set, each with its exact adjoint.
+    function bath_terms(nimp::Int, nbath::Int)
+        terms = _hermitian_terms(nimp; complex_coefficients=true)
+        for q in 1:nbath
+            push!(terms, NormalizedFermionMonomial(0.4 * _deterministic_real(500 + q), (Annihilate(nimp + q), Create(nimp + q))))
+            v = ComplexF64(0.3 * _deterministic_real(700 + q), 0.3 * _deterministic_real(900 + q))
+            factors = (Annihilate(nimp + q), Create(1 + q % nimp))
+            push!(terms, NormalizedFermionMonomial(v, factors))
+            push!(terms, NormalizedFermionMonomial(conj(v), adjoint_factors(factors)))
+        end
+        terms
+    end
+    # Independent of production ranking: destinations are found by raw configuration words.
+    function projected_dense_transition(source, destination, factors)
+        nbits = source.n_bath + source.n_impurity
+        row_of = Dict(configuration_key(state) => i for (i, state) in enumerate(destination.states))
+        dense = zeros(Float64, length(destination), length(source))
+        for (j, state) in enumerate(source.states)
+            result = apply_rightmost_first(configuration_bits(state), factors)
+            result === nothing && continue
+            bits, sign = result
+            key = (nbits, ntuple(w -> UInt64((bits >> (64 * (w - 1))) & ((big(1) << 64) - 1)), cld(nbits, 64)))
+            i = get(row_of, key, 0)
+            i == 0 || (dense[i, j] += sign)
+        end
+        dense
+    end
+    # 65 modes cross the word boundary; the second space reaches two holes and two particles.
+    wide_reference = BathReference([isodd(q) || q % 5 == 0 for q in 1:61])
+    spaces = (ConfigSpace(61, 4, wide_reference, count(wide_reference.occupied) + 2, StrictChargeTransfer(1)),
+              ConfigSpace(8, 4, BathReference([q <= 4 for q in 1:8]), 6, RectangularChargeTransfer(2, 2)))
+    for space in spaces
+        terms = bath_terms(space.n_impurity, space.n_bath)
+        A = compile_hamiltonian(space, terms)
+        @test hermiticity_certificate(A)
+        # The oracle sums in the order it is given; canonical order makes the comparison exact.
+        expected = projected_dense(space, normalize_monomials(terms))
+        actual = zeros(ComplexF64, size(expected))
+        for (i, row) in enumerate(A.incoming), (j, c) in row
+            actual[i, j] = c
+        end
+        @test actual == expected
+        @test all(issorted(first.(row)) && allunique(first.(row)) for row in A.incoming)
+        @test all(c != 0 for row in A.incoming for (_, c) in row)
+        for threads in unique((1, Threads.nthreads()))
+            @test compile_hamiltonian(space, terms; threads).incoming == A.incoming
+        end
+        lower = ConfigSpace(space.n_bath, space.n_impurity, space.reference, space.target_charge - 1, space.policy)
+        for factors in ((Annihilate(2),), (Annihilate(space.n_impurity + space.n_bath),))
+            serial = compile_transition(space, lower, factors; threads=1)
+            @test compile_transition(space, lower, factors).incoming == serial.incoming
+            dense = projected_dense_transition(space, lower, factors)
+            @test all(dense[i, j] == c for (i, row) in enumerate(serial.incoming) for (j, c) in row)
+            @test sum(length, serial.incoming) == count(!iszero, dense)
+        end
+    end
+    space = first(spaces)
+    terms = bath_terms(space.n_impurity, space.n_bath)
+    @test_throws ArgumentError compile_hamiltonian(space, terms; threads=0)
+    @test_throws ArgumentError compile_hamiltonian(space, terms; threads=Threads.nthreads() + 1)
+    @test_throws ArgumentError compile_transition(space, space, (Annihilate(1), Create(2)); threads=0)
+    # Workspace capacities are checked in machine integers and still fail closed.
+    operator = compile_hamiltonian(space, terms)
+    @test_throws OverflowError action_workspace(operator, typemax(Int))
+    @test_throws OverflowError action_workspace(operator, big(2)^70)
+    @test_throws OverflowError action_workspace(compile_transition(space, space, (Annihilate(1), Create(2))), typemax(Int))
+end
+
 include("g6_transitions.jl")

@@ -35,8 +35,8 @@ function local_partition_report(terms::AbstractVector{<:NormalizedFermionMonomia
     terms = normalize_monomials(terms)
     all(all(1 <= f.index <= n for f in m.factors) for m in terms) || throw(ArgumentError("operator mode outside local partition"))
     policy isa DisabledLocalPartition && return LocalHilbertPartitionReport(Vector{Vector{Int}}(), Vector{Vector{Int}}(), false, nothing, false, Tuple{Int,Int,ComplexF64}[], Tuple{Int,Int,Symbol}[], NamedTuple[], Dict{Tuple{Symbol,Int},Dict{Int,Int}}(), OperatorRoutingClass[])
-    # Prove the exponent is representable before constructing a BigInt or any
-    # local state/edge storage.  The public policy budget is an Int, so the
+    # Prove the exponent is representable before constructing any local
+    # state/edge storage.  The public policy budget is an Int, so the
     # representable local Fock dimension must also fit Int.
     n <= 8 * sizeof(Int) - 2 || throw(OverflowError("local Fock dimension exceeds Int"))
     dim_int = Int(1) << n
@@ -52,7 +52,7 @@ function local_partition_report(terms::AbstractVector{<:NormalizedFermionMonomia
     edges = Dict{Tuple{Int,Int},ComplexF64}()
     for source in 0:dim_int-1
         for term in terms
-            result = _apply_term(BigInt(source), term.factors); result === nothing && continue
+            result = _apply_term(UInt64(source), term.factors); result === nothing && continue
             dest, amplitude = result; amplitude == 0 && continue
             edges[(source, Int(dest))] = get(edges, (source, Int(dest)), 0.0 + 0im) + ComplexF64(term.coefficient) * amplitude
         end
@@ -115,7 +115,7 @@ function local_partition_report(terms::AbstractVector{<:NormalizedFermionMonomia
             for source in 0:dim_int-1
                 source_root = roots[source + 1]
                 for (factor, target_map) in ((Create(mode), create_edges), (Annihilate(mode), annihilate_edges))
-                    result = _apply_term(BigInt(source), (factor,)); result === nothing && continue
+                    result = _apply_term(UInt64(source), (factor,)); result === nothing && continue
                     push!(get!(target_map, source_root, Int[]), roots[Int(result[1]) + 1])
                 end
             end
@@ -161,7 +161,7 @@ function local_partition_report(terms::AbstractVector{<:NormalizedFermionMonomia
         for (source_id, block) in enumerate(routing)
             targets = Int[]
             for source in block
-                result = _apply_term(BigInt(source - 1), (f,)); result === nothing && continue
+                result = _apply_term(UInt64(source - 1), (f,)); result === nothing && continue
                 push!(targets, block_of[Int(result[1])])
             end
             unique_targets = unique(targets)

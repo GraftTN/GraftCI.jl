@@ -51,13 +51,20 @@ Base.eltype(::CompiledTransition{T}) where {T} = T
 function action_workspace(A::CompiledTransition{T}, block_columns::Integer=1;
                           policy=ActionPolicy()) where {T}
     block_columns > 0 || throw(ArgumentError("block_columns must be positive"))
-    capacity = big(size(A, 1)) * big(block_columns)
-    capacity <= typemax(Int) || throw(OverflowError("transition workspace capacity exceeds Int"))
-    ActionWorkspace(zeros(T, Int(capacity)), policy, A, nothing, ReentrantLock())
+    capacity = _workspace_capacity(size(A, 1), block_columns, "transition workspace capacity exceeds Int")
+    ActionWorkspace(zeros(T, capacity), policy, A, nothing, ReentrantLock())
+end
+
+"Checked `rows * block_columns` for a workspace allocation."
+function _workspace_capacity(rows::Int, block_columns::Integer, message::String)
+    block_columns <= typemax(Int) || throw(OverflowError(message))
+    capacity, overflow = Base.Checked.mul_with_overflow(rows, Int(block_columns))
+    overflow && throw(OverflowError(message))
+    capacity
 end
 
 function compile_transition(source::ConfigSpace, destination::ConfigSpace,
-                            factors::Tuple)
+                            factors::Tuple; threads::Integer=Base.Threads.nthreads())
     all(factor -> factor isa Union{Create,Annihilate}, factors) ||
         throw(ArgumentError("transition factors must be fermion create/annihilate operators"))
     nbits = source.n_impurity + source.n_bath
@@ -71,17 +78,9 @@ function compile_transition(source::ConfigSpace, destination::ConfigSpace,
     source.n_impurity == destination.n_impurity && source.n_bath == destination.n_bath &&
         source.reference == destination.reference ||
         throw(ArgumentError("transition spaces must share bath reference and global orbital order"))
-    rows = [Dict{Int,Float64}() for _ in 1:length(destination)]
-    for (j, state) in enumerate(source.states)
-        output = _apply_term(configuration_bitpattern(state), factors)
-        output === nothing && continue
-        destination_state = configuration_from_bits(output[1], nbits)
-        i = GraftCIBasis.rank(destination, destination_state)
-        i == 0 && continue
-        rows[i][j] = get(rows[i], j, 0.0) + output[2]
-    end
-    incoming = [Tuple{Int,Float64}[(j, coefficient) for (j, coefficient) in sort(collect(row), by=first)
-                                    if coefficient != 0] for row in rows]
+    table = _WordTermTable{Float64}(Float64[], _WordTerm[], _WordFactor[])
+    _push_word_term!(table, 1.0, factors)
+    incoming = _compile_incoming(source, destination, table, _compile_threads(threads))
     CompiledTransition{Float64,typeof(source),typeof(destination)}(factors, source,
                                                                     destination, incoming)
 end
@@ -171,42 +170,207 @@ function transition_source_norms(A::CompiledTransition, X::AbstractMatrix)
 end
 function action_workspace(A::CompiledHamiltonian{T}, block_columns::Integer=1; policy=ActionPolicy()) where {T}
     block_columns > 0 || throw(ArgumentError("block_columns must be positive"))
-    capacity_big = big(length(A.incoming)) * big(block_columns)
-    capacity_big <= typemax(Int) || throw(OverflowError("workspace capacity exceeds Int"))
-    capacity = Int(capacity_big)
+    capacity = _workspace_capacity(length(A.incoming), block_columns, "workspace capacity exceeds Int")
     ActionWorkspace(zeros(T, capacity), policy, A, nothing, ReentrantLock())
 end
-function compile_hamiltonian(space::ConfigSpace, terms::AbstractVector{<:NormalizedFermionMonomial})
+"""
+    compile_hamiltonian(space, terms; threads=Threads.nthreads())
+
+Project the normalized monomials onto `space` and store the result by
+destination row.  Source configurations are processed in contiguous chunks on
+`threads` tasks; every matrix element is still summed in canonical term order,
+so the compiled operator does not depend on the thread count.
+"""
+function compile_hamiltonian(space::ConfigSpace, terms::AbstractVector{<:NormalizedFermionMonomial};
+                             threads::Integer=Base.Threads.nthreads())
     ms = normalize_monomials(terms)
     for m in ms
         all(f -> 1 <= f.index <= space.n_bath + space.n_impurity, m.factors) || throw(ArgumentError("operator mode outside configuration space"))
     end
     T = isempty(ms) ? Float64 : typeof(ms[1].coefficient)
-    rows = [Dict{Int,T}() for _ in 1:length(space)]
-    for (j, source) in enumerate(space.states)
-        sbits = configuration_bitpattern(source)
-        for m in ms
-            out = _apply_term(sbits, m.factors)
-            out === nothing && continue
-            dest = configuration_from_bits(out[1], length(source))
-            i = GraftCIBasis.rank(space, dest); i == 0 && continue
-            rows[i][j] = get(rows[i], j, zero(T)) + m.coefficient * out[2]
+    table = _WordTermTable{T}(T[], _WordTerm[], _WordFactor[])
+    for m in ms
+        _push_word_term!(table, m.coefficient, m.factors)
+    end
+    CompiledHamiltonian(ms, space, _compile_incoming(space, space, table, _compile_threads(threads)))
+end
+
+# Word-level form of one rightmost-first factor string.  Applying factor `i`
+# to a configuration that already went through factors `1:i-1` is decided
+# from the *source* words alone: every earlier factor toggled exactly one
+# mode, so the occupation it meets is the source occupation flipped once per
+# earlier factor on the same mode, and the fermion sign is the source parity
+# below the mode flipped once per earlier factor on a lower mode.  Both
+# corrections are fixed per term and folded into `required` and `negative`.
+struct _WordFactor
+    word::Int          # word holding the mode
+    bit::UInt64        # the mode's bit inside that word
+    below::UInt64      # lower modes inside the same word
+    required::Bool     # source occupation this factor needs
+end
+struct _WordTerm
+    first::Int         # range of this term in the flat factor list
+    last::Int
+    negative::Bool     # exchange sign that does not depend on the source
+    diagonal::Bool     # every mode is toggled an even number of times
+end
+struct _WordTermTable{T}
+    coefficients::Vector{T}
+    terms::Vector{_WordTerm}
+    factors::Vector{_WordFactor}
+end
+
+function _push_word_term!(table::_WordTermTable{T}, coefficient, factors::Tuple) where {T}
+    first = length(table.factors) + 1
+    negative = false; diagonal = true
+    for (i, f) in enumerate(factors)
+        f isa Union{Create,Annihilate} || throw(ArgumentError("invalid fermion factor"))
+        same = false; lower = false; toggles = 0
+        for (j, g) in enumerate(factors)
+            g.index == f.index && (toggles += 1)
+            j < i || continue
+            g.index == f.index && (same = !same)
+            g.index < f.index && (lower = !lower)
+        end
+        negative ⊻= lower
+        diagonal &= iseven(toggles)
+        bit = UInt64(1) << ((f.index - 1) & 63)
+        push!(table.factors, _WordFactor(((f.index - 1) >>> 6) + 1, bit, bit - UInt64(1),
+                                         (f isa Annihilate) ⊻ same))
+    end
+    push!(table.coefficients, convert(T, coefficient))
+    push!(table.terms, _WordTerm(first, length(table.factors), negative, diagonal))
+    table
+end
+
+function _compile_threads(threads::Integer)
+    threads > 0 || throw(ArgumentError("threads must be positive"))
+    threads <= Base.Threads.nthreads() || throw(ArgumentError("threads exceeds live Julia thread pool"))
+    Int(threads)
+end
+
+"""
+Apply every term of `table` to the source configurations `range` (columns of
+`words`) and return, per source in order, the destination ranks and summed
+coefficients with exact zeros removed.
+"""
+function _compile_columns(words::Matrix{UInt64}, table::_WordTermTable{T}, ranker,
+                          same_space::Bool, range::UnitRange{Int}) where {T}
+    nwords = size(words, 1)
+    terms, factors, coefficients = table.terms, table.factors, table.coefficients
+    parity_below = Vector{Bool}(undef, nwords)       # parity of all lower words
+    destination = Vector{UInt64}(undef, nwords)
+    counts = zeros(Int, length(range))
+    rows = Int[]; values = T[]
+    slot = Dict{Int,Int}()                           # destination rank -> entry of the open column
+    for (column, j) in enumerate(range)
+        offset = (j - 1) * nwords
+        parity = false
+        @inbounds for w in 1:nwords
+            parity_below[w] = parity
+            parity ⊻= isodd(count_ones(words[offset + w]))
+        end
+        start = length(rows)
+        isempty(slot) || empty!(slot)
+        diagonal = zero(T); diagonal_hit = false
+        @inbounds for t in eachindex(terms)
+            term = terms[t]
+            applies = true
+            for k in term.first:term.last
+                f = factors[k]
+                if ((words[offset + f.word] & f.bit) != 0) != f.required
+                    applies = false
+                    break
+                end
+            end
+            applies || continue
+            negative = term.negative
+            for k in term.first:term.last
+                f = factors[k]
+                negative ⊻= parity_below[f.word] ⊻ isodd(count_ones(words[offset + f.word] & f.below))
+            end
+            value = coefficients[t] * (negative ? -1.0 : 1.0)
+            if same_space && term.diagonal
+                diagonal += value; diagonal_hit = true
+                continue
+            end
+            for w in 1:nwords
+                destination[w] = words[offset + w]
+            end
+            for k in term.first:term.last
+                f = factors[k]
+                destination[f.word] ⊻= f.bit
+            end
+            i = rank_words(ranker, destination)
+            i == 0 && continue
+            entry = get(slot, i, 0)
+            if entry == 0
+                push!(rows, i); push!(values, zero(T) + value); slot[i] = length(rows)
+            else
+                values[entry] += value
+            end
+        end
+        diagonal_hit && (push!(rows, j); push!(values, diagonal))
+        kept = start
+        @inbounds for entry in (start + 1):length(rows)
+            values[entry] == 0 && continue
+            kept += 1
+            rows[kept] = rows[entry]; values[kept] = values[entry]
+        end
+        resize!(rows, kept); resize!(values, kept)
+        counts[column] = kept - start
+    end
+    counts, rows, values
+end
+
+function _compile_incoming(source::ConfigSpace, destination::ConfigSpace,
+                           table::_WordTermTable{T}, threads::Int) where {T}
+    words = configuration_words(source)
+    ranker = ProductCombinadicRanker(destination)
+    same_space = source === destination
+    nsource = length(source)
+    # One task per chunk of sources; work too small to repay a task stays serial.
+    nchunks = max(1, min(threads, nsource, (nsource * length(table.terms)) ÷ 65_536))
+    ranges = [(fld((c - 1) * nsource, nchunks) + 1):fld(c * nsource, nchunks) for c in 1:nchunks]
+    chunks = if nchunks == 1
+        [_compile_columns(words, table, ranker, same_space, ranges[1])]
+    else
+        tasks = [Base.Threads.@spawn _compile_columns(words, table, ranker, same_space, range) for range in ranges]
+        [fetch(task) for task in tasks]
+    end
+    row_counts = zeros(Int, length(destination))
+    for (_, rows, _) in chunks, i in rows
+        row_counts[i] += 1
+    end
+    incoming = [Vector{Tuple{Int,T}}(undef, row_counts[i]) for i in eachindex(row_counts)]
+    fill!(row_counts, 0)
+    # Chunks and sources are visited in increasing order, so every row comes
+    # out sorted by source index.
+    for (range, (counts, rows, values)) in zip(ranges, chunks)
+        entry = 0
+        for (column, j) in enumerate(range), _ in 1:counts[column]
+            entry += 1
+            i = rows[entry]; row_counts[i] += 1
+            incoming[i][row_counts[i]] = (j, values[entry])
         end
     end
-    incoming = [Tuple{Int,T}[(j, c) for (j, c) in sort(collect(row), by=first) if c != 0] for row in rows]
-    CompiledHamiltonian(ms, space, incoming)
+    incoming
 end
-function _apply_term(bits::BigInt, factors::Tuple)
-    state = bits; phase = 1.0
+
+"Apply rightmost-first `factors` to a configuration of at most 64 modes."
+function _apply_term(bits::UInt64, factors::Tuple)
+    state = bits; negative = false
     for f in factors
-        b = big(1) << (f.index - 1); parity = isodd(count_ones(state & (b - 1))) ? -1.0 : 1.0; phase *= parity
+        f.index <= 64 || throw(ArgumentError("mode index outside a one-word configuration"))
+        b = UInt64(1) << (f.index - 1)
+        negative ⊻= isodd(count_ones(state & (b - UInt64(1))))
         if f isa Create
             state & b != 0 && return nothing; state |= b
         else
             state & b == 0 && return nothing; state &= ~b
         end
     end
-    state, phase
+    state, negative ? -1.0 : 1.0
 end
 function _gather!(y::AbstractVector, A::CompiledHamiltonian, x::AbstractVector, α::Number, β::Number, policy::ActionPolicy)
     rows = eachindex(y)
