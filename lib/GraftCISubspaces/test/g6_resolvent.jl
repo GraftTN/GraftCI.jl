@@ -251,3 +251,80 @@ end
         @test outcome.reason in (:nonfinite, :dimension, :unsupported_capability)
     end
 end
+
+@testset "G6 budget terminations report the Krylov truncation they completed" begin
+    # k block Lanczos steps reproduce the source moments B' H^m B exactly for
+    # m <= 2k - 1; that identity checks the reported poles against the dense
+    # matrix without repeating the recurrence.
+    rng = Xoshiro(20261203)
+    n, steps = 48, 6
+    raw = randn(rng, ComplexF64, n, n)
+    H = Matrix(Hermitian(raw + raw')) / (4 * sqrt(n))
+    for B in (randn(rng, ComplexF64, n, 1), randn(rng, ComplexF64, n, 2))
+        ws_calls = Ref(0)
+        A = G3Oracle.DenseHermitianMap(H; key=Symbol(:g6_budget_, size(B, 2)), workspace_calls=ws_calls)
+        result = resolve(A, B; policy=ResolventPolicy(max_iterations=steps, max_matvecs=10^4,
+                                                      max_bytes=10^8))
+        @test result isa ResolventTermination
+        @test result.reason == :iteration_budget
+        @test result.diagnostics.primary_reason == :iteration_budget
+        @test result.diagnostics.pole_source == :truncated_krylov
+        @test result.iterations == steps
+        @test result.matvecs == steps * size(B, 2)
+        @test size(result.tridiagonal) == (steps * size(B, 2), steps * size(B, 2))
+        @test length(result.poles) == steps * size(B, 2)
+        @test result.tridiagonal ≈ result.tridiagonal'
+        # The frontier block is part of the basis; the first `steps` blocks carry the Lanczos matrix.
+        Q = result.basis
+        @test size(Q, 2) == (steps + 1) * size(B, 2)
+        @test norm(Q' * Q - I) <= 1e-10
+        Qk = Q[:, 1:size(result.tridiagonal, 1)]
+        @test Qk' * H * Qk ≈ result.tridiagonal atol=1e-10
+        for m in 0:(2 * steps - 1)
+            moment = sum(pole.residue * pole.energy^m for pole in result.poles)
+            @test moment ≈ B' * H^m * B atol=1e-10
+        end
+        zgrid = ComplexF64[-0.3 + 0.2im, 0.1 + 0.4im]
+        grid = evaluate_resolvent(result, zgrid)
+        @test grid.status == :iteration_budget
+        @test grid.values[:, :, 2] ≈ sum(pole.residue / (zgrid[2] - pole.energy) for pole in result.poles)
+        # One workspace serves the whole run.
+        @test ws_calls[] == 1
+    end
+
+    # The matvec budget stops at the same kind of truncation.
+    A = G3Oracle.DenseHermitianMap(H; key=:g6_budget_matvec)
+    b = randn(rng, ComplexF64, n, 1)
+    limited = resolve(A, b; policy=ResolventPolicy(max_iterations=100, max_matvecs=9, max_bytes=10^8))
+    @test limited isa ResolventTermination
+    @test limited.reason == :matvec_budget
+    @test limited.diagnostics.pole_source == :truncated_krylov
+    @test length(limited.poles) == limited.iterations
+    @test sum(real(pole.residue[1, 1]) for pole in limited.poles) ≈ real(dot(b, b))
+
+    # Stopped before the first action there is nothing to report.
+    starved = resolve(A, b; policy=ResolventPolicy(max_iterations=100, max_matvecs=1, max_bytes=10^8))
+    @test starved isa ResolventTermination
+    @test isempty(starved.poles) || length(starved.poles) == starved.iterations
+end
+
+@testset "G6 deflation is judged against the norm of the operator action" begin
+    # e1 is invariant up to a coupling of 1e-6 on a scale of 1e6.  Relative to
+    # the action that residual is 1e-12, below the rank-reveal tolerance, so
+    # the Krylov space is closed after one step.
+    H = ComplexF64[1e6 0 1e-6; 0 2e6 0; 1e-6 0 3e6]
+    A = G3Oracle.DenseHermitianMap(H; key=:g6_relative_deflation)
+    result = resolve(A, reshape(ComplexF64[1, 0, 0], :, 1);
+                     policy=ResolventPolicy(max_iterations=8, max_matvecs=64, max_bytes=10^6))
+    @test result isa ResolventSuccess
+    @test result.status == :deflated
+    @test length(result.poles) == 1
+    @test result.poles[1].energy ≈ 1e6
+
+    # The same coupling on a unit scale is far above the tolerance and is resolved.
+    unit = G3Oracle.DenseHermitianMap(ComplexF64[1 0 1e-6; 0 2 0; 1e-6 0 3]; key=:g6_unit_scale)
+    resolved = resolve(unit, reshape(ComplexF64[1, 0, 0], :, 1);
+                       policy=ResolventPolicy(max_iterations=8, max_matvecs=64, max_bytes=10^6))
+    @test resolved isa ResolventSuccess
+    @test length(resolved.poles) == 2
+end

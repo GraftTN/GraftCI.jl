@@ -166,15 +166,41 @@ end
 function _res_termination(reason::Symbol, ::Type{T}, n::Int, source_norms,
                           source_rank::Int, iterations::Int, matvecs::Int,
                           diagnostics::NamedTuple; basis=nothing,
-                          projected_matrix=nothing, tridiagonal=nothing) where {T<:Number}
+                          projected_matrix=nothing, tridiagonal=nothing,
+                          poles=nothing) where {T<:Number}
     Q = basis === nothing ? _res_empty_basis(T, n) : Matrix{T}(basis)
     P = projected_matrix === nothing ? Matrix{T}(undef, 0, 0) : Matrix{T}(projected_matrix)
     L = tridiagonal === nothing ? Matrix{T}(undef, 0, 0) : Matrix{T}(tridiagonal)
     diag = hasproperty(diagnostics, :reached_limits) ? diagnostics :
            merge(diagnostics, (reached_limits=(reason,), primary_reason=reason))
-    ResolventTermination{T,typeof(Q)}(reason, ResolventPole{T}[],
+    ResolventTermination{T,typeof(Q)}(reason, poles === nothing ? ResolventPole{T}[] : poles,
                                       Float64.(source_norms), source_rank,
                                       iterations, matvecs, Q, P, L, diag)
+end
+
+"""
+Termination at a budget.  The block Lanczos matrix of the iterations that
+were completed is a valid Krylov truncation of the resolvent, so its Ritz
+poles are reported together with that matrix.  They have not passed the
+projected-matrix audit a `ResolventSuccess` carries, which the diagnostics
+record as `pole_source = :truncated_krylov`.
+"""
+function _res_budget_termination(reason::Symbol, ::Type{T}, n::Int, source_norms,
+                                 source_rank::Int, iterations::Int, matvecs::Int,
+                                 diagnostics::NamedTuple, basis,
+                                 alpha_blocks, beta_blocks, R::AbstractMatrix{T},
+                                 source_columns::Int) where {T<:Number}
+    if isempty(alpha_blocks)
+        return _res_termination(reason, T, n, source_norms, source_rank, iterations,
+                                matvecs, merge(diagnostics, (pole_source=:none,));
+                                basis=basis)
+    end
+    tridiagonal = _res_block_tridiagonal(alpha_blocks, beta_blocks)
+    poles = _res_poles(tridiagonal, R, source_columns)
+    _res_termination(reason, T, n, source_norms, source_rank, iterations, matvecs,
+                     merge(diagnostics, (pole_source=:truncated_krylov,
+                                         tridiagonal_dimension=size(tridiagonal, 1)));
+                     basis=basis, tridiagonal=tridiagonal, poles=poles)
 end
 
 function _res_validate_map(A::AbstractHermitianLinearMap{T}) where {T<:Number}
@@ -239,6 +265,20 @@ function _res_source_qr(B::AbstractMatrix{T}, policy::ResolventPolicy;
                                       "source norms must match source column count"))
     m == 0 && throw(ResolventPreflightError(:zero_source,
                                             "source block must have at least one column"))
+    if m == 1
+        # A single column is its own rank-revealing factorization: its norm is
+        # the only singular value, so no decomposition is needed.
+        σ = Float64(norms[1])
+        σ > policy.rank_reveal_atol + policy.rank_reveal_rtol * σ ||
+            return (_res_empty_basis(T, n), Matrix{T}(undef, 0, m), norms, 0)
+        Q = Matrix{T}(undef, n, 1)
+        Q .= B ./ σ
+        err = abs(real(dot(Q, Q)) - 1)
+        err <= policy.orthogonality_atol + policy.orthogonality_rtol ||
+            throw(ResolventPreflightError(:rank_reveal,
+                                          "source rank revelation failed orthogonality check"))
+        return Q, fill(convert(T, dot(Q, B)), 1, 1), norms, 1
+    end
     S = svd(Matrix(B); full=false)
     σ = S.S
     σmax = isempty(σ) ? 0.0 : Float64(maximum(σ))
@@ -346,25 +386,88 @@ function _res_protocol_preflight(A::AbstractHermitianLinearMap{T}, n::Int,
     workspace
 end
 
-function _res_project_and_reveal(W::AbstractMatrix{T}, Q::AbstractMatrix{T},
-                                 policy::ResolventPolicy) where {T<:Number}
-    C = Matrix{T}(W)
-    if size(Q, 2) > 0
-        if policy.reorthogonalization isa FullReorthogonalization
-            C .-= Q * (Q' * C)
-            C .-= Q * (Q' * C)
-        else
-            overlap = Q' * C
-            if norm(overlap) > policy.reorthogonalization.threshold *
-                               max(norm(C), eps(Float64))
-                C .-= Q * overlap
-            end
-        end
+"Column store for the accepted Krylov blocks; grows geometrically, never by concatenation."
+mutable struct _ResBasis{T<:Number}
+    data::Matrix{T}
+    columns::Int
+    widths::Vector{Int}
+    limit::Int          # column count the run cannot exceed
+end
+
+function _ResBasis(Q0::AbstractMatrix{T}, limit::Int) where {T<:Number}
+    n, width = size(Q0)
+    data = Matrix{T}(undef, n, max(width, min(limit, max(4 * width, 16))))
+    copyto!(view(data, :, 1:width), Q0)
+    _ResBasis{T}(data, width, Int[width], limit)
+end
+
+_res_columns(basis::_ResBasis) = view(basis.data, :, 1:basis.columns)
+
+"Block `back` steps behind the frontier (`back = 0` is the frontier itself)."
+function _res_block(basis::_ResBasis, back::Int)
+    stop = basis.columns - sum(view(basis.widths, (length(basis.widths) - back + 1):length(basis.widths)); init=0)
+    view(basis.data, :, (stop - basis.widths[end - back] + 1):stop)
+end
+
+function _res_push!(basis::_ResBasis{T}, block::AbstractMatrix{T}) where {T<:Number}
+    needed = basis.columns + size(block, 2)
+    if needed > size(basis.data, 2)
+        capacity = max(needed, min(max(basis.limit, needed), 2 * size(basis.data, 2)))
+        grown = Matrix{T}(undef, size(basis.data, 1), capacity)
+        copyto!(view(grown, :, 1:basis.columns), _res_columns(basis))
+        basis.data = grown
     end
-    Qnext = _res_source_qr(C, policy)[1]
+    copyto!(view(basis.data, :, (basis.columns + 1):needed), block)
+    push!(basis.widths, size(block, 2))
+    basis.columns = needed
+    basis
+end
+
+# `Q' * W` and `W -= Q * C` for a block `W`.  A single-column block, the
+# common case of one source vector, goes through the matrix-vector kernels.
+function _res_overlap(Q::AbstractMatrix{T}, W::AbstractMatrix{T}) where {T<:Number}
+    size(W, 2) == 1 || return Q' * W
+    overlap = Matrix{T}(undef, size(Q, 2), 1)
+    LinearAlgebra.mul!(view(overlap, :, 1), Q', view(W, :, 1))
+    overlap
+end
+
+function _res_subtract!(W::AbstractMatrix{T}, Q::AbstractMatrix{T},
+                        C::AbstractMatrix{T}) where {T<:Number}
+    if size(W, 2) == 1
+        LinearAlgebra.mul!(view(W, :, 1), Q, view(C, :, 1), -one(T), one(T))
+    else
+        LinearAlgebra.mul!(W, Q, C, -one(T), one(T))
+    end
+    W
+end
+
+"Remove from `W`, in place, its components along the orthonormal columns `Q`."
+function _res_reorthogonalize!(W::AbstractMatrix{T}, Q::AbstractMatrix{T},
+                               ::FullReorthogonalization) where {T<:Number}
+    # Classical Gram-Schmidt, applied twice.
+    for _ in 1:2
+        _res_subtract!(W, Q, _res_overlap(Q, W))
+    end
+    W
+end
+
+function _res_reorthogonalize!(W::AbstractMatrix{T}, Q::AbstractMatrix{T},
+                               mode::SelectiveReorthogonalization) where {T<:Number}
+    overlap = _res_overlap(Q, W)
+    if norm(overlap) > mode.threshold * max(norm(W), eps(Float64))
+        _res_subtract!(W, Q, overlap)
+    end
+    W
+end
+
+"Orthonormal basis of the already projected block `W`, audited against `Q`."
+function _res_reveal(W::AbstractMatrix{T}, Q::AbstractMatrix{T},
+                     policy::ResolventPolicy) where {T<:Number}
+    Qnext = _res_source_qr(W, policy)[1]
     if size(Q, 2) > 0 && size(Qnext, 2) > 0
         tolerance = policy.orthogonality_atol + policy.orthogonality_rtol
-        norm(Q' * Qnext, 2) <= tolerance ||
+        norm(_res_overlap(Q, Qnext), 2) <= tolerance ||
             throw(_ResolventOrthogonalityFailure(
                 "accepted resolvent block violates declared orthogonality tolerance"))
     end
@@ -458,7 +561,7 @@ function _resolve_backend(A::AbstractHermitianLinearMap{T}, B::AbstractMatrix{T}
                                  reached_limits=(:memory_budget,),
                                  primary_reason=:memory_budget))
     workspace_width = max(size(B, 2), 1)
-    _res_protocol_preflight(A, n, workspace_width)
+    workspace = _res_protocol_preflight(A, n, workspace_width)
     Q0, R, _, rank0 = _res_source_qr(B, policy; source_norms=actual_norms)
     rank0 == 0 && return _res_termination(:zero_source, T, n, declared_norms, 0,
                                           0, 0,
@@ -467,8 +570,13 @@ function _resolve_backend(A::AbstractHermitianLinearMap{T}, B::AbstractMatrix{T}
                                            reached_limits=(:zero_source,),
                                            primary_reason=:zero_source);
                                           basis=Q0)
-    Qblocks = Matrix{T}[Q0]
-    beta_previous = Matrix{T}(undef, 0, rank0)
+    # Every iteration adds at most `rank0` columns and the basis never has
+    # more than `n`; the store grows geometrically up to that bound.
+    limit = policy.max_iterations < n ÷ rank0 ? rank0 * (policy.max_iterations + 1) : n
+    basis = _ResBasis(Q0, limit)
+    # One action block and the preflight workspace serve every iteration; a
+    # frontier is never wider than the source block they were sized for.
+    action_block = Matrix{T}(undef, n, rank0)
     iterations = 0
     matvecs = 0
     deflations = 0
@@ -476,84 +584,72 @@ function _resolve_backend(A::AbstractHermitianLinearMap{T}, B::AbstractMatrix{T}
     alpha_blocks = Matrix{T}[]
     beta_blocks = Matrix{T}[]
     terminal_status = :converged
+    # The counters are passed in rather than captured, so they stay unboxed.
+    budget(reason, done_iterations, done_matvecs, diagnostics) =
+        _res_budget_termination(reason, T, n, declared_norms, rank0, done_iterations,
+                                done_matvecs, diagnostics, _res_columns(basis),
+                                alpha_blocks, beta_blocks, R, size(B, 2))
     while true
-        Qj = Qblocks[end]
+        Qj = _res_block(basis, 0)
         width = size(Qj, 2)
-        basis_columns = sum(size(Q, 2) for Q in Qblocks)
-        required_bytes = _res_bytes(A, n, basis_columns, size(B, 2), T, policy;
+        required_bytes = _res_bytes(A, n, basis.columns, size(B, 2), T, policy;
                                     workspace_columns=width)
         required_bytes <= policy.max_bytes ||
-            return _res_termination(:memory_budget, T, n, declared_norms, rank0,
-                                    iterations, matvecs,
-                                    (required_bytes=required_bytes,
-                                     max_bytes=policy.max_bytes,
-                                     deflations=deflations,
-                                     reached_limits=(:memory_budget,),
-                                     primary_reason=:memory_budget);
-                                    basis=hcat(Qblocks...))
+            return budget(:memory_budget, iterations, matvecs,
+                          (required_bytes=required_bytes,
+                           max_bytes=policy.max_bytes,
+                           deflations=deflations,
+                           reached_limits=(:memory_budget,),
+                           primary_reason=:memory_budget))
         if matvecs + width > policy.max_matvecs
             reached = iterations >= policy.max_iterations ?
                       (:matvec_budget, :iteration_budget) : (:matvec_budget,)
-            return _res_termination(:matvec_budget, T, n, declared_norms, rank0,
-                                    iterations, matvecs,
-                                    (deflations=deflations,
-                                     reached_limits=reached,
-                                     primary_reason=:matvec_budget);
-                                    basis=hcat(Qblocks...))
+            return budget(:matvec_budget, iterations, matvecs,
+                          (deflations=deflations,
+                           reached_limits=reached,
+                           primary_reason=:matvec_budget))
         end
-        iterations == policy.max_iterations && begin
-            return _res_termination(:iteration_budget, T, n, declared_norms,
-                                    rank0, iterations, matvecs,
-                                    (deflations=deflations,
-                                     reached_limits=(:iteration_budget,),
-                                     primary_reason=:iteration_budget);
-                                    basis=hcat(Qblocks...))
-        end
-        Wraw = try
-            _res_action(A, Qj)
-        catch error
-            rethrow(error)
-        end
+        iterations == policy.max_iterations &&
+            return budget(:iteration_budget, iterations, matvecs,
+                          (deflations=deflations,
+                           reached_limits=(:iteration_budget,),
+                           primary_reason=:iteration_budget))
+        W = view(action_block, :, 1:width)
+        fill!(W, zero(T))
+        LinearAlgebra.mul!(W, A, Qj, one(T), zero(T), workspace)
         matvecs += width
-        all(isfinite, real.(Wraw)) && all(isfinite, imag.(complex.(Wraw))) ||
+        all(isfinite, W) ||
             return _res_termination(:nonfinite, T, n, declared_norms, rank0,
                                     iterations + 1, matvecs,
                                     (deflations=deflations,
                                      reached_limits=_res_reached_limits(
                                          :nonfinite, iterations + 1, matvecs, policy),
                                      primary_reason=:nonfinite);
-                                    basis=hcat(Qblocks...))
+                                    basis=_res_columns(basis))
         iterations += 1
-        W = Wraw
-        alpha = Qj' * W
+        # The deflation test below is relative to the action as the map
+        # returned it, so its norm is taken before W is projected in place.
+        action_norm = norm(W)
+        alpha = _res_overlap(Qj, W)
         push!(alpha_blocks, Matrix{T}((alpha + alpha') / 2))
-        W .-= Qj * alpha
-        if length(Qblocks) > 1
-            Qprev = Qblocks[end - 1]
-            beta_previous = Qprev' * Wraw
-            push!(beta_blocks, Matrix{T}(beta_previous))
-            W .-= Qprev * beta_previous
+        _res_subtract!(W, Qj, alpha)
+        if length(basis.widths) > 1
+            Qprev = _res_block(basis, 1)
+            beta = _res_overlap(Qprev, W)
+            push!(beta_blocks, beta)
+            _res_subtract!(W, Qprev, beta)
         end
-        Qold = hcat(Qblocks...)
-        if policy.reorthogonalization isa FullReorthogonalization
-            W .-= Qold * (Qold' * W)
-            W .-= Qold * (Qold' * W)
-        else
-            overlap = Qold' * W
-            if norm(overlap) > policy.reorthogonalization.threshold *
-                               max(norm(W), eps(Float64))
-                W .-= Qold * overlap
-            end
-        end
+        Qold = _res_columns(basis)
+        _res_reorthogonalize!(W, Qold, policy.reorthogonalization)
         residual_norm = norm(W)
         threshold = policy.rank_reveal_atol + policy.rank_reveal_rtol *
-                    max(1.0, norm(Wraw))
+                    max(1.0, action_norm)
         if residual_norm <= threshold
             terminal_status = :deflated
             break
         end
         Qnext = try
-            _res_project_and_reveal(W, Qold, policy)
+            _res_reveal(W, Qold, policy)
         catch error
             if error isa _ResolventOrthogonalityFailure
                 reason = :orthogonality_failure
@@ -588,51 +684,42 @@ function _resolve_backend(A::AbstractHermitianLinearMap{T}, B::AbstractMatrix{T}
         end
         next_rank < rank_previous && (deflations += 1)
         rank_previous = next_rank
-        push!(Qblocks, Qnext)
+        _res_push!(basis, Qnext)
         # The accepted frontier still needs one further operator action before
         # its projected poles are certified.  Charge that future expansion
         # before returning a seemingly complete basis at the iteration limit.
-        next_basis_columns = sum(size(Q, 2) for Q in Qblocks)
-        if matvecs + next_basis_columns > policy.max_matvecs
+        if matvecs + basis.columns > policy.max_matvecs
             reached = iterations >= policy.max_iterations ?
                       (:matvec_budget, :iteration_budget) : (:matvec_budget,)
-            return _res_termination(:matvec_budget, T, n, declared_norms,
-                                    rank0, iterations, matvecs,
-                                    (deflations=deflations,
-                                     reached_limits=reached,
-                                     primary_reason=:matvec_budget);
-                                    basis=hcat(Qblocks...))
+            return budget(:matvec_budget, iterations, matvecs,
+                          (deflations=deflations,
+                           reached_limits=reached,
+                           primary_reason=:matvec_budget))
         end
         iterations >= policy.max_iterations &&
-            return _res_termination(:iteration_budget, T, n, declared_norms,
-                                    rank0, iterations, matvecs,
-                                    (deflations=deflations,
-                                     reached_limits=(:iteration_budget,),
-                                     primary_reason=:iteration_budget);
-                                    basis=hcat(Qblocks...))
-        size(hcat(Qblocks...), 2) >= n && break
+            return budget(:iteration_budget, iterations, matvecs,
+                          (deflations=deflations,
+                           reached_limits=(:iteration_budget,),
+                           primary_reason=:iteration_budget))
+        basis.columns >= n && break
     end
-    Q = hcat(Qblocks...)
+    Q = Matrix{T}(_res_columns(basis))
     # Recompute the projected matrix with one original-operator action per
     # retained basis block.  This is still matrix-free; only Q' A Q is stored.
     required_bytes = _res_bytes(A, n, size(Q, 2), size(B, 2), T, policy;
                                 workspace_columns=size(Q, 2))
     required_bytes <= policy.max_bytes ||
-        return _res_termination(:memory_budget, T, n, declared_norms, rank0,
-                                iterations, matvecs,
-                                (required_bytes=required_bytes,
-                                 max_bytes=policy.max_bytes,
-                                 deflations=deflations,
-                                 reached_limits=(:memory_budget,),
-                                 primary_reason=:memory_budget);
-                                basis=Q)
+        return budget(:memory_budget, iterations, matvecs,
+                      (required_bytes=required_bytes,
+                       max_bytes=policy.max_bytes,
+                       deflations=deflations,
+                       reached_limits=(:memory_budget,),
+                       primary_reason=:memory_budget))
     size(Q, 2) <= policy.max_matvecs - matvecs ||
-        return _res_termination(:matvec_budget, T, n, declared_norms, rank0,
-                                iterations, matvecs,
-                                (deflations=deflations,
-                                 reached_limits=(:matvec_budget,),
-                                 primary_reason=:matvec_budget);
-                                basis=Q)
+        return budget(:matvec_budget, iterations, matvecs,
+                      (deflations=deflations,
+                       reached_limits=(:matvec_budget,),
+                       primary_reason=:matvec_budget))
     AQ = _res_action(A, Q)
     matvecs += size(Q, 2)
     all(isfinite, real.(AQ)) && all(isfinite, imag.(complex.(AQ))) ||
@@ -644,8 +731,7 @@ function _resolve_backend(A::AbstractHermitianLinearMap{T}, B::AbstractMatrix{T}
                                  primary_reason=:nonfinite);
                                 basis=Q)
     projected = Matrix(Q' * AQ)
-    tridiagonal = _res_band_from_projected(projected,
-                                            Int[size(block, 2) for block in Qblocks])
+    tridiagonal = _res_band_from_projected(projected, copy(basis.widths))
     recurrence_error = norm(projected - tridiagonal, 2)
     recurrence_tolerance = (policy.orthogonality_atol + policy.orthogonality_rtol) *
                            max(1.0, norm(projected, 2))
@@ -676,7 +762,15 @@ function _resolve_backend(A::AbstractHermitianLinearMap{T}, B::AbstractMatrix{T}
     grid === nothing ? result : evaluate_resolvent(result, grid)
 end
 
-"""Compute a matrix-free block band-Lanczos resolvent from source block `B`."""
+"""
+Compute a matrix-free block band-Lanczos resolvent from source block `B`.
+
+A `ResolventSuccess` is returned when the Krylov space closes and the projected
+matrix passes its audit.  A run that stops at the iteration, matvec, or memory
+budget returns a `ResolventTermination` whose `tridiagonal` and `poles` are the
+block Lanczos matrix of the completed iterations and its Ritz poles; other
+terminations carry no poles.
+"""
 function band_lanczos_resolvent(A::AbstractHermitianLinearMap{T},
                                 B::AbstractMatrix{T};
                                 policy::ResolventPolicy=ResolventPolicy(),
