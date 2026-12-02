@@ -52,4 +52,35 @@ end
     @test charge_unrank(dp, 2, 0, 0) == [1, 2]
 end
 
+@testset "word-level rank kernel and fixed-width helpers" begin
+    # Every 14-bit pattern, inside the space or not (wrong charge, too many
+    # holes or particles), must rank exactly as the dictionary ranks it.
+    small = ConfigSpace(9, 5, BathReference([q <= 5 for q in 1:9]), 7, RectangularChargeTransfer(1, 1))
+    small_ranker = ProductCombinadicRanker(small)
+    @test all(rank_words(small_ranker, (UInt64(bits),)) == rank(small, bits) for bits in 0:(2^14 - 1))
+
+    # Holes, particles, and impurity electrons together; the first space is three words wide.
+    occupied = [isodd(q) || q % 7 == 0 for q in 1:126]
+    for space in (ConfigSpace(126, 4, BathReference(occupied), count(occupied) + 2, RectangularChargeTransfer(1, 1)),
+                  ConfigSpace(9, 5, BathReference([q <= 5 for q in 1:9]), 7, RectangularChargeTransfer(2, 2)),
+                  ConfigSpace(0, 6, BathReference(Bool[]), 3, StrictChargeTransfer(0)))
+        ranker = ProductCombinadicRanker(space)
+        words = configuration_words(space)
+        @test size(words) == (cld(space.n_bath + space.n_impurity, 64), length(space))
+        @test all(Tuple(words[:, i]) == unrank(space, i).words for i in 1:length(space))
+        @test all(rank_words(ranker, view(words, :, i)) == i for i in 1:length(space))
+        @test all(rank(ranker, unrank(space, i)) == rank(space, unrank(space, i)) for i in 1:length(space))
+    end
+
+    # binomial(66, 33) fits Int although its running products do not.
+    @test GraftCIBasis._checked_binom(66, 33) == binomial(big(66), 33)
+    @test_throws OverflowError GraftCIBasis._checked_binom(70, 35)
+    @test GraftCIBasis._checked_product(3, 5, 7) == 105
+    @test_throws OverflowError GraftCIBasis._checked_product(typemax(Int), 2)
+    @test GraftCIBasis._subset_combinations(5, 3) ==
+          sort!([[a, b, c] for a in 1:5 for b in a+1:5 for c in b+1:5]; by=reverse)
+    @test GraftCIBasis._subset_combinations(4, 0) == [Int[]]
+    @test isempty(GraftCIBasis._subset_combinations(3, 4))
+end
+
 include("g1_independent.jl")

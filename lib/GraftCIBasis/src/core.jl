@@ -50,6 +50,12 @@ function Base.getindex(a::FermionConfiguration, i::Int)
     ((a.words[cld(i, width)] >> ((i - 1) % width)) & one(eltype(a.words))) == one(eltype(a.words))
 end
 
+# Configurations are stored as 64-bit words; mode `i` is bit `(i - 1) % 64` of
+# word `(i - 1) ÷ 64 + 1`.  Kernels work on these words directly; the
+# arbitrary-precision bit pattern below is only a boundary representation.
+@inline _word_of(i::Int) = ((i - 1) >>> 6) + 1
+@inline _bit_of(i::Int) = UInt64(1) << ((i - 1) & 63)
+
 function _config_from_bits(bits::Integer, nbits::Int)
     nbits >= 0 || throw(ArgumentError("negative nbits"))
     bits >= 0 || throw(ArgumentError("negative bits"))

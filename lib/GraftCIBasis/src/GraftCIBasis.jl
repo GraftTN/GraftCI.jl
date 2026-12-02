@@ -18,6 +18,6 @@ export AbstractFiniteFactorSpace, AbstractFiniteFactorOperator,
     full_fock_configuration, canonical_bytes, canonical_digest, RadixFactorSpace,
     DenseFactorOperator, ProductAdditiveRanker, charge_dimension, charge_rank,
     configuration_bitpattern, configuration_from_bits,
-    charge_unrank
+    charge_unrank, configuration_words, rank_words
 
 end

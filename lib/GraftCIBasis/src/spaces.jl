@@ -119,9 +119,11 @@ struct ConfigSpace
     identity::ConfigurationSpaceIdentity
 end
 
+# Both helpers keep the running value below `typemax(Int)` and multiply it by
+# one `Int`, so the exact intermediate always fits in `Int128`.
 function _checked_binom(n::Int, k::Int)
     0 <= k <= n || return 0
-    k = min(k, n-k); value = big(1)
+    k = min(k, n-k); value = Int128(1)
     for i in 1:k
         value = (value * (n-k+i)) ÷ i
         value > typemax(Int) && throw(OverflowError("binomial dimension exceeds Int"))
@@ -129,7 +131,7 @@ function _checked_binom(n::Int, k::Int)
     Int(value)
 end
 function _checked_product(xs::Int...)
-    p = big(1)
+    p = Int128(1)
     for x in xs
         x >= 0 || throw(ArgumentError("negative factor")); p *= x
         p > typemax(Int) && throw(OverflowError("configuration dimension exceeds Int"))
@@ -137,42 +139,29 @@ function _checked_product(xs::Int...)
     Int(p)
 end
 
+"All `k`-subsets of `1:n` in colex order, i.e. by increasing `_colex_rank`."
 function _subset_combinations(n::Int, k::Int)
-    (k < 0 || k > n) && return Vector{Vector{Int}}()
     out = Vector{Vector{Int}}()
-    function rec(start::Int, left::Int, cur::Vector{Int})
-        if left == 0
-            push!(out, copy(cur)); return
+    (k < 0 || k > n) && return out
+    sizehint!(out, _checked_binom(n, k))
+    current = collect(1:k)
+    while true
+        push!(out, copy(current))
+        # Colex successor: advance the lowest element that can move up by one
+        # and reset everything below it.
+        j = 1
+        while j <= k && current[j] + 1 == (j == k ? n + 1 : current[j + 1])
+            j += 1
         end
-        for x in start:(n-left+1)
-            push!(cur, x); rec(x+1, left-1, cur); pop!(cur)
+        j > k && break
+        current[j] += 1
+        for i in 1:j-1
+            current[i] = i
         end
     end
-    rec(1, k, Int[])
-    sort!(out, by=s -> _colex_rank(s))
     out
 end
 _colex_rank(s::Vector{Int}) = sum((_checked_binom(x - 1, j) for (j, x) in enumerate(s)); init=0)
-
-function _setbit!(bits::BigInt, i::Int)
-    bits | (big(1) << (i - 1))
-end
-function _state_from_parts(nimp::Int, ref, holes, particles, impurity)
-    bits = big(0)
-    for q in eachindex(ref)
-        ref[q] && (bits = _setbit!(bits, nimp + q))
-    end
-    for q in holes
-        bits &= ~(big(1) << (nimp + q - 1))
-    end
-    for q in particles
-        bits = _setbit!(bits, nimp + q)
-    end
-    for a in impurity
-        bits = _setbit!(bits, a)
-    end
-    bits
-end
 
 function ConfigSpace(n_bath::Integer, n_impurity::Integer, reference::BathReference,
                      target_charge::Integer, policy::Union{StrictChargeTransfer,RectangularChargeTransfer})
@@ -186,6 +175,12 @@ function ConfigSpace(n_bath::Integer, n_impurity::Integer, reference::BathRefere
     lv, lc = length(occinds), length(empinds)
     effective = effective isa StrictChargeTransfer ? StrictChargeTransfer(min(effective.max_order, lv + lc)) : RectangularChargeTransfer(min(effective.max_holes, lv), min(effective.max_particles, lc))
     blocks = BlockInfo[]; states = FermionConfiguration{UInt64}[]; index = Dict{FermionConfiguration{UInt64},Int}(); offset = 0
+    nbits = ni + nb
+    reference_words = zeros(UInt64, cld(nbits, 64))
+    for q in 1:nb
+        reference.occupied[q] && (reference_words[_word_of(ni + q)] |= _bit_of(ni + q))
+    end
+    bath_words = similar(reference_words); words = similar(reference_words)
     for nh in 0:lv, np in 0:lc
         allowed = effective isa StrictChargeTransfer ? nh + np <= effective.max_order : nh <= effective.max_holes && np <= effective.max_particles
         allowed || continue
@@ -196,10 +191,23 @@ function ConfigSpace(n_bath::Integer, n_impurity::Integer, reference::BathRefere
         block = BlockInfo(nh, np, nf, hd, pd, fd, offset)
         push!(blocks, block)
         hs, ps, fs = _subset_combinations(lv, nh), _subset_combinations(lc, np), _subset_combinations(ni, nf)
-        for h in hs, p in ps, f in fs
-            hole_modes = [occinds[x] for x in h]; particle_modes = [empinds[x] for x in p]
-            c = _config_from_bits(_state_from_parts(ni, reference.occupied, hole_modes, particle_modes, f), ni + nb)
-            push!(states, c); index[c] = length(states)
+        sizehint!(states, length(states) + dim); sizehint!(index, length(states) + dim)
+        for h in hs, p in ps
+            copyto!(bath_words, reference_words)
+            for x in h
+                mode = ni + occinds[x]; bath_words[_word_of(mode)] &= ~_bit_of(mode)
+            end
+            for x in p
+                mode = ni + empinds[x]; bath_words[_word_of(mode)] |= _bit_of(mode)
+            end
+            for f in fs
+                copyto!(words, bath_words)
+                for a in f
+                    words[_word_of(a)] |= _bit_of(a)
+                end
+                c = FermionConfiguration(words, nbits)
+                push!(states, c); index[c] = length(states)
+            end
         end
         offset += dim
     end
@@ -230,8 +238,62 @@ end
 struct SortedRanker{S<:ConfigSpace}
     space::S
 end
+
+"""
+    ProductCombinadicRanker(space)
+
+Closed-form ranker for the `:colex_product_one_based` convention.  The rank of
+a configuration is computed from its 64-bit words with population counts and
+a binomial table, without a dictionary lookup and without allocating.
+"""
 struct ProductCombinadicRanker{S<:ConfigSpace}
     space::S
+    impurity_mask::Vector{UInt64}
+    hole_mask::Vector{UInt64}        # bath modes occupied in the reference
+    particle_mask::Vector{UInt64}    # bath modes empty in the reference
+    position::Vector{Int}            # mode -> one-based position inside its class
+    binomial::Matrix{Int}            # binomial[n + 1, k + 1]; -1 where it exceeds Int
+    block_of::Matrix{Int}            # block_of[nh + 1, np + 1]; 0 where no block exists
+end
+
+function ProductCombinadicRanker(space::S) where {S<:ConfigSpace}
+    ni, nb = space.n_impurity, space.n_bath
+    nwords = cld(ni + nb, 64)
+    impurity_mask, hole_mask, particle_mask = zeros(UInt64, nwords), zeros(UInt64, nwords), zeros(UInt64, nwords)
+    position = zeros(Int, ni + nb)
+    for a in 1:ni
+        impurity_mask[_word_of(a)] |= _bit_of(a); position[a] = a
+    end
+    lv = 0; lc = 0
+    for q in 1:nb
+        mode = ni + q
+        if space.reference.occupied[q]
+            lv += 1; hole_mask[_word_of(mode)] |= _bit_of(mode); position[mode] = lv
+        else
+            lc += 1; particle_mask[_word_of(mode)] |= _bit_of(mode); position[mode] = lc
+        end
+    end
+    max_nh = maximum((b.nh for b in space.blocks); init=0)
+    max_np = maximum((b.np for b in space.blocks); init=0)
+    max_nf = maximum((b.nf for b in space.blocks); init=0)
+    block_of = zeros(Int, max_nh + 1, max_np + 1)
+    for (id, b) in enumerate(space.blocks)
+        block_of[b.nh + 1, b.np + 1] = id
+    end
+    # Pascal's triangle up to the largest class and the largest subset any
+    # block uses.  Entries beyond Int are marked -1; a configuration inside
+    # the space only ever reads entries bounded by its block dimensions.
+    nmax, kmax = max(ni, lv, lc), max(max_nh, max_np, max_nf)
+    binomial = zeros(Int, nmax + 1, kmax + 1)
+    for n in 0:nmax
+        binomial[n + 1, 1] = 1
+        for k in 1:min(n, kmax)
+            a, b = binomial[n, k], binomial[n, k + 1]
+            value, overflow = Base.Checked.add_with_overflow(a, b)
+            binomial[n + 1, k + 1] = (a < 0 || b < 0 || overflow) ? -1 : value
+        end
+    end
+    ProductCombinadicRanker{S}(space, impurity_mask, hole_mask, particle_mask, position, binomial, block_of)
 end
 dimension(r::Union{SortedRanker,ProductCombinadicRanker}) = dimension(r.space)
 config_identity(r::Union{SortedRanker,ProductCombinadicRanker}) = config_identity(r.space)
@@ -245,25 +307,76 @@ function rank(r::SortedRanker, state::FermionConfiguration)
 end
 rank(r::SortedRanker, bits::Integer) = rank(r, _config_from_bits(bits, r.space.n_bath + r.space.n_impurity))
 
+"""
+    rank_words(ranker, words) -> Int
+
+One-based rank of the configuration whose occupation bits are held in the
+64-bit `words` (any indexable collection with one entry per word of the
+space), or `0` when the configuration lies outside the space.  This is the
+allocation-free kernel behind `rank(::ProductCombinadicRanker, state)`; bits
+above the last mode must be clear.
+"""
+function rank_words(r::ProductCombinadicRanker, words)
+    nwords = length(r.impurity_mask)
+    nh = 0; np = 0; nf = 0
+    @inbounds for w in 1:nwords
+        x = words[w]
+        nf += count_ones(x & r.impurity_mask[w])
+        nh += count_ones(~x & r.hole_mask[w])
+        np += count_ones(x & r.particle_mask[w])
+    end
+    (nh < size(r.block_of, 1) && np < size(r.block_of, 2)) || return 0
+    id = @inbounds r.block_of[nh + 1, np + 1]
+    id == 0 && return 0
+    block = @inbounds r.space.blocks[id]
+    block.nf == nf || return 0
+    # Colex rank of each occupied set: sum of binomial(position - 1, k) over
+    # its members in increasing order, k counting from one.
+    rh = 0; rp = 0; rf = 0; kh = 0; kp = 0; kf = 0
+    @inbounds for w in 1:nwords
+        x = words[w]; base = (w - 1) << 6
+        bits = x & r.impurity_mask[w]
+        while bits != 0
+            kf += 1; rf += r.binomial[r.position[base + trailing_zeros(bits) + 1], kf + 1]
+            bits &= bits - 1
+        end
+        bits = ~x & r.hole_mask[w]
+        while bits != 0
+            kh += 1; rh += r.binomial[r.position[base + trailing_zeros(bits) + 1], kh + 1]
+            bits &= bits - 1
+        end
+        bits = x & r.particle_mask[w]
+        while bits != 0
+            kp += 1; rp += r.binomial[r.position[base + trailing_zeros(bits) + 1], kp + 1]
+            bits &= bits - 1
+        end
+    end
+    block.offset + rh * block.particle_dim * block.impurity_dim + rp * block.impurity_dim + rf + 1
+end
+
+"""
+    configuration_words(space) -> Matrix{UInt64}
+
+Occupation words of every configuration of `space`, one column per state in
+rank order.  Word-level kernels read this dense table instead of converting
+each configuration to an arbitrary-precision bit pattern.
+"""
+function configuration_words(space::ConfigSpace)
+    nwords = cld(space.n_impurity + space.n_bath, 64)
+    table = Matrix{UInt64}(undef, nwords, length(space.states))
+    for (j, state) in enumerate(space.states)
+        words = state.words
+        for w in 1:nwords
+            table[w, j] = words[w]
+        end
+    end
+    table
+end
+
 function _product_rank(r::ProductCombinadicRanker, state::FermionConfiguration)
-    s = r.space; bits = _bits(state); ni, nb = s.n_impurity, s.n_bath
-    state.nbits == ni + nb || return 0
-    holes = Int[]; particles = Int[]; impurity = Int[]
-    for a in 1:ni
-        ((bits >> (a - 1)) & 1) == 1 && push!(impurity, a)
-    end
-    occ = findall(s.reference.occupied); emp = findall(!, s.reference.occupied)
-    for (j, q) in enumerate(occ)
-        ((bits >> (ni + q - 1)) & 1) == 0 && push!(holes, j)
-    end
-    for (j, q) in enumerate(emp)
-        ((bits >> (ni + q - 1)) & 1) == 1 && push!(particles, j)
-    end
-    nh, np, nf = length(holes), length(particles), length(impurity)
-    block = findfirst(b -> b.nh == nh && b.np == np && b.nf == nf, s.blocks)
-    block === nothing && return 0
-    b = s.blocks[block]; rh, rp, rf = _colex_rank(holes), _colex_rank(particles), _colex_rank(impurity)
-    b.offset + rh * b.particle_dim * b.impurity_dim + rp * b.impurity_dim + rf + 1
+    state.nbits == r.space.n_impurity + r.space.n_bath || return 0
+    state isa FermionConfiguration{UInt64} && return rank_words(r, state.words)
+    rank_words(r, _config_from_bits(_bits(state), state.nbits).words)
 end
 rank(r::ProductCombinadicRanker, state::FermionConfiguration) = _product_rank(r, state)
 rank(r::ProductCombinadicRanker, bits::Integer) = rank(r, _config_from_bits(bits, r.space.n_bath + r.space.n_impurity))
@@ -278,9 +391,9 @@ struct ProductAdditiveRanker
         for w in ws
             next = copy(d)
             for ((k, q), value) in d
-                updated = big(get(next, (k + 1, q + w), 0)) + value
-                updated <= typemax(Int) || throw(OverflowError("additive count exceeds Int"))
-                next[(k + 1, q + w)] = Int(updated)
+                updated, overflow = Base.Checked.add_with_overflow(get(next, (k + 1, q + w), 0), value)
+                overflow && throw(OverflowError("additive count exceeds Int"))
+                next[(k + 1, q + w)] = updated
             end
             d = next
         end
@@ -309,10 +422,11 @@ charge_unrank(r::ProductAdditiveRanker, k::Integer, q::Integer, zero_rank::Integ
 end
 
 function full_fock_configuration(nbits::Int, occupied::AbstractVector{<:Integer})
-    bits = big(0)
+    nbits >= 0 || throw(ArgumentError("negative nbits"))
+    words = zeros(UInt64, cld(nbits, 64))
     for i in occupied
         1 <= i <= nbits || throw(ArgumentError("occupied orbital outside nbits"))
-        bits |= big(1) << (i - 1)
+        words[_word_of(Int(i))] |= _bit_of(Int(i))
     end
-    _config_from_bits(bits, nbits)
+    FermionConfiguration(words, nbits)
 end
