@@ -18,7 +18,7 @@ include("api.jl")
 export AbstractImpuritySolver, AbstractImpurityWorkspace, AbstractImpuritySolveRequest,
     AbstractImpuritySolveResult, CISolver, CIWorkspace, CISolveRequest,
     AbstractCISolveResult, CIRitzSolveResult, CIManifoldResult, CINonconvergedResult, CIScanResult,
-    TargetIrrep, U1Irrep, IrrepScan, Lowest, Below, CompleteManifold,
+    TargetIrrep, U1Irrep, IrrepScan, Lowest, Below, CompleteManifold, SpinZ, TotalSpin,
     ConfigurationSpaceIdentity, CompiledHamiltonianIdentity,
     SolverPolicyIdentity, RequestIdentity,
     CIGreensStart, CIGreensSector, CIGreensRequest, CIGreensResult, CIGreensTermination, solve!, EnergyConvention, kappa, canonical_identity,

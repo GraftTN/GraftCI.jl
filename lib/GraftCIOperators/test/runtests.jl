@@ -3,6 +3,8 @@ using LinearAlgebra
 using GraftCIBasis
 using GraftCIOperators
 
+include("spin_audit.jl")
+
 include("g2_oracle.jl")
 using .G2Oracle
 
@@ -542,3 +544,5 @@ end
 end
 
 include("g6_transitions.jl")
+include("csf.jl")
+include("guga.jl")

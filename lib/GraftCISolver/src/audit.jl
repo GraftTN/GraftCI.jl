@@ -370,8 +370,7 @@ function SpinPairing(; impurity_pairs=(), bath_pairs=())
     SpinPairing(impurity_pairs, bath_pairs)
 end
 
-function _validate_spin_pairing(pairing::SpinPairing, space::GraftCIBasis.ConfigSpace)
-    nimp, nbath = space.n_impurity, space.n_bath
+function _validate_spin_pairing_counts(pairing::SpinPairing, nimp::Int, nbath::Int)
     all(1 <= index <= nimp for pair in pairing.impurity_pairs for index in pair) ||
         throw(ArgumentError("impurity SpinPairing index is outside FlavorLayout order"))
     all(1 <= index <= nbath for pair in pairing.bath_pairs for index in pair) ||
@@ -383,9 +382,9 @@ function _validate_spin_pairing(pairing::SpinPairing, space::GraftCIBasis.Config
     nothing
 end
 
-function _spin_global_pairs(pairing::SpinPairing, space::GraftCIBasis.ConfigSpace)
+function _spin_global_pairs(pairing::SpinPairing, nimp::Int)
     impurity = pairing.impurity_pairs
-    bath = Tuple((space.n_impurity + pair[1], space.n_impurity + pair[2])
+    bath = Tuple((nimp + pair[1], nimp + pair[2])
                  for pair in pairing.bath_pairs)
     (impurity..., bath...)
 end
@@ -414,12 +413,12 @@ function spin_diagnostic(pairing::SpinPairing, space::GraftCIBasis.ConfigSpace,
                          action_policy=GraftCIOperators.ActionPolicy())
     isfinite(Float64(tolerance)) && tolerance >= 0 ||
         throw(ArgumentError("spin diagnostic tolerance must be finite and nonnegative"))
-    _validate_spin_pairing(pairing, space)
+    _validate_spin_pairing_counts(pairing, space.n_impurity, space.n_bath)
     size(vectors, 1) == length(space) ||
         throw(DimensionMismatch("spin diagnostic vectors must match configuration-space dimension"))
     all(value -> isfinite(real(value)) && isfinite(imag(complex(value))), vectors) ||
         throw(ArgumentError("spin diagnostic vectors must be finite"))
-    pairs = _spin_global_pairs(pairing, space)
+    pairs = _spin_global_pairs(pairing, space.n_impurity)
     raising, lowering, sz_map = _spin_compiled_maps(space, pairs)
     action_policy isa GraftCIOperators.ActionPolicy ||
         throw(ArgumentError("spin diagnostic action_policy must be an ActionPolicy"))

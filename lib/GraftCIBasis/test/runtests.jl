@@ -84,3 +84,5 @@ end
 end
 
 include("g1_independent.jl")
+include("spin_z.jl")
+include("guga.jl")

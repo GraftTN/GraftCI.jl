@@ -112,10 +112,10 @@ function _transition_weights(transitions::AbstractVector{<:LehmannTransition};
                              source_states=nothing)
     isempty(transitions) && source_states === nothing &&
         throw(ArgumentError("Lehmann transition set cannot be empty"))
-    source_groups = Dict{Any,Tuple{Int,Float64}}()
+    source_groups = Dict{Any,Tuple{Int,Float64,Int}}()
     for transition in transitions
         source_groups[transition.source_state] =
-            (transition.source_charge, transition.source_energy)
+            (transition.source_charge, transition.source_energy, 1)
     end
     if zero_temperature && source_states === nothing
         implicit = [(transition.source_charge, transition.source_energy) for transition in transitions
@@ -133,35 +133,39 @@ function _transition_weights(transitions::AbstractVector{<:LehmannTransition};
                 charge >= 0 && isfinite(energy) || throw(ArgumentError("invalid source-state catalog entry"))
                 entry.id in seen_ids && throw(ArgumentError("duplicate source-state identity"))
                 push!(seen_ids, entry.id)
-                source_groups[entry.id] = (charge, energy)
+                multiplicity = get(entry, :multiplicity, 1)
+                multiplicity isa Integer && multiplicity > 0 ||
+                    throw(ArgumentError("source multiplicity must be a positive integer"))
+                source_groups[entry.id] = (charge, energy, Int(multiplicity))
             elseif entry isa Tuple && length(entry) == 3
                 charge = Int(entry[2]); energy = Float64(entry[3])
                 charge >= 0 && isfinite(energy) || throw(ArgumentError("invalid source-state catalog entry"))
                 entry[1] in seen_ids && throw(ArgumentError("duplicate source-state identity"))
                 push!(seen_ids, entry[1])
-                source_groups[entry[1]] = (charge, energy)
+                source_groups[entry[1]] = (charge, energy, 1)
             elseif entry isa Tuple && length(entry) == 2
                 charge = Int(entry[1]); energy = Float64(entry[2])
                 charge >= 0 && isfinite(energy) || throw(ArgumentError("invalid source-state catalog entry"))
                 entry in seen_ids && throw(ArgumentError("duplicate source-state identity"))
                 push!(seen_ids, entry)
-                source_groups[entry] = (charge, energy)
+                source_groups[entry] = (charge, energy, 1)
             else
                 throw(ArgumentError("source_states entries must be (id,charge,energy) or (charge,energy)"))
             end
         end
     end
     group_keys = collect(keys(source_groups))
-    group_κ = [let (charge, energy) = source_groups[key]
+    group_κ = [let (charge, energy, _) = source_groups[key]
         energy - (Float64(mu) - Float64(included_mu)) * charge
     end for key in group_keys]
+    multiplicities = [source_groups[key][3] for key in group_keys]
     group_weights = zeros(Float64, length(group_keys))
     ensemble_status = :finite_temperature
     if zero_temperature
         beta === nothing || throw(ArgumentError("zero-temperature ensemble must not use beta"))
         minimum_κ = minimum(group_κ)
         active = findall(value -> value == minimum_κ, group_κ)
-        group_weights[active] .= 1 / length(active)
+        group_weights[active] .= multiplicities[active]
         ensemble_status = :zero_temperature_degenerate
     else
         beta isa Real || throw(ArgumentError("finite-temperature beta must be finite and positive"))
@@ -169,10 +173,12 @@ function _transition_weights(transitions::AbstractVector{<:LehmannTransition};
             throw(ArgumentError("finite-temperature beta must be finite and positive"))
         μ = Float64(mu); μin = Float64(included_mu)
         isfinite(μ) && isfinite(μin) || throw(ArgumentError("requested and included chemical potentials must be finite"))
-        shifted = -β .* (group_κ .- minimum(group_κ)); group_weights = exp.(shifted); group_weights ./= sum(group_weights)
+        shifted = -β .* (group_κ .- minimum(group_κ))
+        group_weights = multiplicities .* exp.(shifted)
     end
-    weights = [group_weights[findfirst(==(transition.source_state), group_keys)]
-               for transition in transitions]
+    group_weights ./= sum(group_weights)
+    weights_by_state = Dict(zip(group_keys, group_weights))
+    weights = [weights_by_state[t.source_state] for t in transitions]
     weights, ensemble_status
 end
 

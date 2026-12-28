@@ -5,12 +5,16 @@ using SHA
 
 include("core.jl")
 include("spaces.jl")
+include("spin_z.jl")
+include("csf.jl")
+include("guga.jl")
 include("factors.jl")
 
 export AbstractFiniteFactorSpace, AbstractFiniteFactorOperator,
+    CSFSpace, csf_dimension, GUGASpace, guga_pattern, guga_storage_bytes,
     factor_dimension, factor_identity, factor_contains, factor_rank,
     factor_unrank, factor_source, factor_destination, incoming_transitions,
-    FermionConfiguration, ConfigSpace, StrictChargeTransfer,
+    FermionConfiguration, ConfigSpace, SpinZSpace, spin_z_dimension, StrictChargeTransfer,
     RectangularChargeTransfer, BathReference, ExplicitTieOccupations,
     RejectTie, EnergyConvention, fermi_reference, ProductCombinadicRanker,
     SortedRanker, rank, unrank, tryrank, dimension, configurations,

@@ -35,8 +35,10 @@ end
 Base.size(A::CompiledHamiltonian) = (length(A.incoming), length(A.incoming))
 Base.size(A::CompiledHamiltonian, d::Integer) = size(A)[d]
 
-"""Matrix-free projected one-particle transition between adjacent spaces."""
-struct CompiledTransition{T,S,D}
+abstract type AbstractCITransition end
+
+"""Projected one-particle transition between adjacent spaces."""
+struct CompiledTransition{T,S,D} <: AbstractCITransition
     factors::Tuple
     source::S
     destination::D
@@ -63,7 +65,9 @@ function _workspace_capacity(rows::Int, block_columns::Integer, message::String)
     capacity
 end
 
-function compile_transition(source::ConfigSpace, destination::ConfigSpace,
+const DeterminantSpace = Union{ConfigSpace,SpinZSpace}
+
+function compile_transition(source::DeterminantSpace, destination::DeterminantSpace,
                             factors::Tuple; threads::Integer=Base.Threads.nthreads())
     all(factor -> factor isa Union{Create,Annihilate}, factors) ||
         throw(ArgumentError("transition factors must be fermion create/annihilate operators"))
@@ -154,11 +158,11 @@ transition_workspace_bytes(A::CompiledTransition, columns::Integer=1) = begin
     columns > 0 || throw(ArgumentError("transition workspace columns must be positive"))
     BigInt(sizeof(ComplexF64)) * BigInt(size(A, 1)) * BigInt(columns)
 end
-transition_identity(A::CompiledTransition) =
+transition_identity(A::AbstractCITransition) =
     (source=GraftCIBasis.config_identity(A.source), destination=GraftCIBasis.config_identity(A.destination),
      factors=A.factors, version=:projected_transition_v1)
 
-function transition_source_norms(A::CompiledTransition, X::AbstractMatrix)
+function transition_source_norms(A::AbstractCITransition, X::AbstractMatrix)
     size(X, 1) == size(A, 2) || throw(DimensionMismatch("transition source block shape"))
     norms = Float64[]
     for j in axes(X, 2)
@@ -181,13 +185,13 @@ destination row.  Source configurations are processed in contiguous chunks on
 `threads` tasks; every matrix element is still summed in canonical term order,
 so the compiled operator does not depend on the thread count.
 """
-function compile_hamiltonian(space::ConfigSpace, terms::AbstractVector{<:NormalizedFermionMonomial};
+function compile_hamiltonian(space::DeterminantSpace, terms::AbstractVector{<:NormalizedFermionMonomial};
                              threads::Integer=Base.Threads.nthreads())
     ms = normalize_monomials(terms)
     for m in ms
         all(f -> 1 <= f.index <= space.n_bath + space.n_impurity, m.factors) || throw(ArgumentError("operator mode outside configuration space"))
     end
-    T = isempty(ms) ? Float64 : typeof(ms[1].coefficient)
+    T = fieldtype(eltype(ms), :coefficient)
     table = _WordTermTable{T}(T[], _WordTerm[], _WordFactor[])
     for m in ms
         _push_word_term!(table, m.coefficient, m.factors)
@@ -323,7 +327,7 @@ function _compile_columns(words::Matrix{UInt64}, table::_WordTermTable{T}, ranke
     counts, rows, values
 end
 
-function _compile_incoming(source::ConfigSpace, destination::ConfigSpace,
+function _compile_incoming(source::DeterminantSpace, destination::DeterminantSpace,
                            table::_WordTermTable{T}, threads::Int) where {T}
     words = configuration_words(source)
     ranker = ProductCombinadicRanker(destination)
@@ -428,9 +432,10 @@ function diagonal!(d::AbstractVector, A::CompiledHamiltonian, workspace=nothing)
     end
     d
 end
-function hermiticity_certificate(A::CompiledHamiltonian)
+hermiticity_certificate(A::CompiledHamiltonian) = hermiticity_certificate(A.terms)
+function hermiticity_certificate(terms::AbstractVector{<:NormalizedFermionMonomial})
     keys = Dict{Tuple,Number}()
-    for m in A.terms
+    for m in terms
         structural = _canonical_structural(m.factors); structural === nothing && return false
         factors, sign = structural; keys[factors] = get(keys, factors, zero(m.coefficient)) + sign * m.coefficient
     end

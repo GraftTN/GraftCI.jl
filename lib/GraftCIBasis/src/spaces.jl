@@ -283,7 +283,11 @@ function ProductCombinadicRanker(space::S) where {S<:ConfigSpace}
     # Pascal's triangle up to the largest class and the largest subset any
     # block uses.  Entries beyond Int are marked -1; a configuration inside
     # the space only ever reads entries bounded by its block dimensions.
-    nmax, kmax = max(ni, lv, lc), max(max_nh, max_np, max_nf)
+    binomial = _rank_binomial_table(max(ni, lv, lc), max(max_nh, max_np, max_nf))
+    ProductCombinadicRanker{S}(space, impurity_mask, hole_mask, particle_mask, position, binomial, block_of)
+end
+
+function _rank_binomial_table(nmax::Int, kmax::Int)
     binomial = zeros(Int, nmax + 1, kmax + 1)
     for n in 0:nmax
         binomial[n + 1, 1] = 1
@@ -293,7 +297,7 @@ function ProductCombinadicRanker(space::S) where {S<:ConfigSpace}
             binomial[n + 1, k + 1] = (a < 0 || b < 0 || overflow) ? -1 : value
         end
     end
-    ProductCombinadicRanker{S}(space, impurity_mask, hole_mask, particle_mask, position, binomial, block_of)
+    binomial
 end
 dimension(r::Union{SortedRanker,ProductCombinadicRanker}) = dimension(r.space)
 config_identity(r::Union{SortedRanker,ProductCombinadicRanker}) = config_identity(r.space)
@@ -352,25 +356,6 @@ function rank_words(r::ProductCombinadicRanker, words)
         end
     end
     block.offset + rh * block.particle_dim * block.impurity_dim + rp * block.impurity_dim + rf + 1
-end
-
-"""
-    configuration_words(space) -> Matrix{UInt64}
-
-Occupation words of every configuration of `space`, one column per state in
-rank order.  Word-level kernels read this dense table instead of converting
-each configuration to an arbitrary-precision bit pattern.
-"""
-function configuration_words(space::ConfigSpace)
-    nwords = cld(space.n_impurity + space.n_bath, 64)
-    table = Matrix{UInt64}(undef, nwords, length(space.states))
-    for (j, state) in enumerate(space.states)
-        words = state.words
-        for w in 1:nwords
-            table[w, j] = words[w]
-        end
-    end
-    table
 end
 
 function _product_rank(r::ProductCombinadicRanker, state::FermionConfiguration)

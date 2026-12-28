@@ -3,3 +3,4 @@ using GraftCISolver
 
 include("g4_contract.jl")
 include("g6_greens.jl")
+include("spin_sectors.jl")
