@@ -122,6 +122,55 @@ the requested global mode order, including both spin blocks when requested.
 `diagnostics.thermodynamic_coverage == :complete` indicates that the selected
 states, including multiplicity, account for the full Fock space.
 
+## Symmetric Improved Estimator (SIE)
+
+Use `self_energy=SymmetricImprovedEstimator()` for an unbroadened impurity
+self-energy. The original `self_energy=true` computes Dyson's difference
+on the full impurity-plus-bath grid. Both require addition and removal.
+
+```julia
+# Using the spin sectors and pairing from the example above:
+request = CIGreensRequest(starts; spin_pairing=pairing, beta=10.0, mu=0.0,
+    included_mu=solver.energy_convention.included_mu,
+    self_energy=SymmetricImprovedEstimator())
+result = solve!(CIWorkspace(), solver, problem, request)
+sigma = result.discrete_self_energy
+sigma.hartree_fock                 # static matrix
+sigma.poles                        # real energies, positive semidefinite residues
+values = evaluate_self_energy(sigma, ComplexF64[0.1im, 0.3im])
+```
+
+With `zgrid`, `result.green` and `result.self_energy` also hold grid values.
+Without it, both are `nothing`; `result.poles` still holds the ordinary Green
+function poles. SIE defaults to all impurity modes. If `indices` selects or
+reorders them, the solver still eliminates the **whole** impurity block
+before taking the requested submatrix. The estimator uses the selected
+thermal ensemble; a causal result does not imply full thermal coverage.
+
+Following [Zacinskis et al., v1, Eqs. (9)–(13) and Appendix B.3](https://arxiv.org/pdf/2605.04974v1),
+the solver starts each block Lanczos calculation with both the impurity
+fermions `a` and `q = [a,H₁]`. Here `H₁` is exactly `problem.interaction`,
+including any one-body counterterms in its lowering, not `problem.h_loc`.
+It must preserve the chosen spin symmetry separately. The two sets share
+the same poles, spin factors, chemical-potential shift and thermal weights.
+The Schur complement is formed **after** combining the thermal sources.
+
+For joint pole amplitudes `[A Q]` and real pole energies `Ω`, let `U` span
+the orthogonal complement of the columns of `A`. The discrete estimator is
+
+```math
+\Sigma(z) = Q^\dagger A +
+  (U^\dagger Q)^\dagger (zI-U^\dagger\Omega U)^{-1}(U^\dagger Q).
+```
+
+This evaluates the Schur complement by diagonalizing a Hermitian compression
+once, without inverting the augmented weight matrix or fitting a broadened
+spectrum. It also works when some auxiliary channels vanish. For an existing
+list of joint `LehmannPole` values in `[a; q]` order, call
+`symmetric_improved_estimator(poles; max_bytes=...)` directly. The dense
+pole-space eigensolve needs quadratic storage in the number of independent
+pole amplitudes and is subject to the solver's memory budget.
+
 Mathematical provenance is public: Kolorenč–Shick–Lichtenstein, PRB 92 085125
 (2015), DOI 10.1103/PhysRevB.92.085125; Wallerberger–Held, PRR 4 033238
 (2022), DOI 10.1103/PhysRevResearch.4.033238; and Davidson, JCP 17 87

@@ -283,6 +283,9 @@ _sector_key(charge::Integer) = (Int(charge), nothing)
 _sector_key(start::CIGreensStart) = (start.charge, start.spin_sector)
 _sector_key(sector::CIGreensSector) = (sector.charge, _spin_sector(sector.space))
 
+"""Request the discrete symmetric improved estimator of the impurity self-energy from joint (a, [a,H₁]) poles."""
+struct SymmetricImprovedEstimator end
+
 struct CIGreensRequest <: AbstractImpuritySolveRequest
     sectors::Tuple
     spin_pairing::Union{Nothing,SpinPairing}
@@ -294,7 +297,7 @@ struct CIGreensRequest <: AbstractImpuritySolveRequest
     included_mu::Float64
     zero_temperature::Bool
     zgrid::Union{Nothing,Vector{ComplexF64}}
-    self_energy::Bool
+    self_energy::Union{Bool,SymmetricImprovedEstimator}
     coverage_status::Symbol
     coverage_certified::Bool
     source_states::Union{Nothing,Vector{Int}}
@@ -303,7 +306,7 @@ struct CIGreensRequest <: AbstractImpuritySolveRequest
                              indices=nothing, addition::Bool=true,
                              removal::Bool=true, beta=nothing, mu::Real=0.0,
                              included_mu::Real=0.0, zero_temperature::Bool=false,
-                             zgrid=nothing, self_energy::Bool=false,
+                             zgrid=nothing, self_energy::Union{Bool,SymmetricImprovedEstimator}=false,
                              coverage_status::Symbol=:unknown, coverage_certified::Bool=false,
                              source_states=nothing,
                              source_state_sets=nothing)
@@ -367,6 +370,7 @@ struct CIGreensResult{T} <: AbstractCISolveResult
     grid::Union{Nothing,Vector{ComplexF64}}
     green::Union{Nothing,Array{ComplexF64,3}}
     self_energy::Union{Nothing,Array{ComplexF64,3}}
+    discrete_self_energy::Union{Nothing,DiscreteSelfEnergy}
     coverage_status::Symbol
     identities::NamedTuple
     diagnostics::NamedTuple
@@ -375,7 +379,7 @@ end
 
 CIGreensResult(poles::Vector{LehmannPole{T}}, grid, green, self_energy,
                coverage_status::Symbol, identities::NamedTuple) where {T} =
-    CIGreensResult{T}(poles, grid, green, self_energy, coverage_status, identities, (;), ())
+    CIGreensResult{T}(poles, grid, green, self_energy, nothing, coverage_status, identities, (;), ())
 
 struct CIGreensTermination <: AbstractCISolveResult
     reason::Symbol
@@ -463,6 +467,12 @@ function _validate_interaction_terms(terms, nimp::Int)
     normalized
 end
 
+function _interaction_terms(problem::GraftImpurityProblems.ImpurityProblem)
+    layout = GraftImpurityProblems.problem_layout(problem)
+    _validate_interaction_terms(normalized_ci_monomials(problem.interaction, layout),
+                                length(GraftImpurityFoundations.flavors(layout)))
+end
+
 function _impurity_terms(problem::GraftImpurityProblems.ImpurityProblem)
     layout = GraftImpurityProblems.problem_layout(problem)
     nimp = length(GraftImpurityFoundations.flavors(layout)); bath = GraftImpurityBaths.bath_orbitals(problem.bath)
@@ -481,9 +491,7 @@ function _impurity_terms(problem::GraftImpurityProblems.ImpurityProblem)
             push!(terms, NormalizedFermionMonomial(conj(v), (Annihilate(global_index), Create(mode))))
         end
     end
-    interaction_terms = _validate_interaction_terms(
-        normalized_ci_monomials(problem.interaction, layout), nimp)
-    append!(terms, interaction_terms)
+    append!(terms, _interaction_terms(problem))
     normalized = normalize_monomials(terms)
     _number_conserving(normalized) || throw(ArgumentError("CI supports only number-conserving Hamiltonian terms"))
     normalized
@@ -1165,7 +1173,9 @@ function _greens_preflight_budget(solver::CISolver,
     estimate(key) = get!(estimates, key) do
         _sector_estimate(solver, nbath, nimp, length(terms), key..., pairs)
     end
-    nindices = isempty(request.indices) ? total : length(request.indices)
+    symmetric = request.self_energy isa SymmetricImprovedEstimator
+    nindices = isempty(request.indices) ? (symmetric ? nimp : total) : length(request.indices)
+    ncolumns = symmetric ? 2 * nimp : nindices
     retained = big(0)
     pole_storage = big(0)
     transition_storage = big(0)
@@ -1205,11 +1215,23 @@ function _greens_preflight_budget(solver::CISolver,
         persistent += GraftCIOperators.guga_segment_bytes(length(pairs)) +
                       length(pairs) * solver.action_policy.thread_count
     end
-    persistent += sizeof(ComplexF64) * (3 * retained + big(source_count) * nindices +
-                  max_target_dim * (nindices + 1) + max(pole_storage, 1) * big(nindices)^2)
+    persistent += sizeof(ComplexF64) * (3 * retained + big(source_count) * ncolumns +
+                  max_target_dim * (ncolumns + 1) + max(pole_storage, 1) * big(ncolumns)^2)
+    if symmetric
+        # H₁ is applied in each source/destination sector. Keep the joint
+        # transition residues and weighted poles until the Schur projection.
+        interaction = _interaction_terms(problem)
+        spin === nothing || certify_spin_symmetry(interaction, pairs; su2=spin isa TotalSpin)
+        for ((N, label), e) in estimates
+            iszero(e.dim) && continue
+            persistent += _sector_estimate(solver, nbath, nimp, length(interaction), N, label, pairs).bytes
+        end
+        persistent += sizeof(ComplexF64) * (retained + 2 * max_target_dim +
+                      pole_storage * (big(ncolumns)^2 + big(nindices)^2))
+    end
     if request.zgrid !== nothing
         persistent += sizeof(ComplexF64) * big(nindices)^2 * length(request.zgrid) *
-                      (request.self_energy ? 2 : 1)
+                      (request.self_energy === false ? 1 : 2)
     end
     remaining = solver.max_bytes - persistent
     remaining > 0 || throw(CIPreflightError(:memory_budget,
@@ -1283,12 +1305,16 @@ function _greens_validate_sectors(request::CIGreensRequest, solver::CISolver,
         all(residuals[j] <= residual_atol + residual_rtol * max(1.0, abs(sector.energies[j])) for j in eachindex(residuals)) ||
             throw(CIPreflightError(:sector_residual, "starting sector eigenpairs are not residual-certified"))
     end
-    indices = isempty(request.indices) ? collect(1:nbits) : copy(request.indices)
-    isempty(indices) || (allunique(indices) && all(1 <= i <= nbits for i in indices)) ||
-        throw(CIPreflightError(:invalid_indices, "one-particle indices must be unique global mode indices"))
-    request.self_energy && indices != collect(1:nbits) &&
+    symmetric = request.self_energy isa SymmetricImprovedEstimator
+    limit = symmetric ? first(sectors).space.n_impurity : nbits
+    indices = isempty(request.indices) ? collect(1:limit) : copy(request.indices)
+    allunique(indices) && all(1 <= i <= limit for i in indices) ||
+        throw(CIPreflightError(:invalid_indices, symmetric ?
+            "symmetric self-energy indices must be impurity modes" :
+            "one-particle indices must be unique global mode indices"))
+    request.self_energy === true && indices != collect(1:nbits) &&
         throw(CIPreflightError(:unsupported_self_energy, "self-energy requires the full impurity-plus-bath matrix"))
-    request.self_energy && request.zgrid === nothing &&
+    request.self_energy === true && request.zgrid === nothing &&
         throw(CIPreflightError(:invalid_grid, "self-energy requires an explicit finite z grid"))
     request.source_states === nothing || all(i -> 1 <= i <= size(first(sectors).vectors,2), request.source_states) ||
         throw(CIPreflightError(:invalid_source_state, "source state index is outside the starting sector"))
@@ -1341,6 +1367,40 @@ function _green_residue(residue, channels, addition)
     result
 end
 
+# H₁ is impurity-local: it preserves the bath-transfer cutoff and, for
+# spin-resolved runs, the chosen spin sector. Thus the commutator can be
+# formed directly in the two projected spaces, also on the GUGA backend.
+function _interaction_images(H₁, source, selected, policy)
+    ws = action_workspace(H₁, 1; policy)
+    images = Matrix{ComplexF64}(undef, length(source.space), length(selected))
+    for (j, state) in enumerate(selected)
+        mul!(view(images, :, j), H₁, view(source.vectors, :, state), 1, 0, ws)
+    end
+    images
+end
+
+function _green_source_block(source, destination, vector, channels, addition, policy,
+                             interaction_image, destination_interaction, interaction_ws)
+    m = length(channels.modes)
+    joint = interaction_image !== nothing
+    block = Matrix{ComplexF64}(undef, length(destination), joint ? 2m : m)
+    for (column, mode) in enumerate(channels.modes)
+        factor = addition ? Create(mode) : Annihilate(mode)
+        transition = compile_transition(source, destination, (factor,))
+        ws = action_workspace(transition, 1; policy)
+        a = view(block, :, column)
+        mul!(a, transition, vector, channels.amplitude, 0, ws)
+        joint || continue
+        # q = a H₁ - H₁ a, q† = H₁ a† - a† H₁. The same spinor amplitude
+        # multiplies both source columns before the common Lanczos run.
+        q = view(block, :, m + column)
+        sign = addition ? 1 : -1
+        mul!(q, destination_interaction, a, sign, 0, interaction_ws)
+        mul!(q, transition, interaction_image, -sign * channels.amplitude, 1, ws)
+    end
+    block
+end
+
 function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
                                solver::CISolver, problem, available_bytes::Int)
     transitions = LehmannTransition[]
@@ -1351,6 +1411,14 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
     action = _greens_charge_action(problem)
     maps = Dict{Tuple{Int,SpinSector},Union{Nothing,CompiledHamiltonian,GUGAHamiltonian}}(
         _sector_key(sector) => sector.hamiltonian for sector in request.sectors)
+    symmetric = request.self_energy isa SymmetricImprovedEstimator
+    # Eliminate every impurity a channel, even for a requested submatrix.
+    modes = symmetric ? collect(1:first(request.sectors).space.n_impurity) : indices
+    interaction = symmetric ? _interaction_terms(problem) : nothing
+    local_maps = Dict{Tuple{Int,SpinSector},Union{CompiledHamiltonian,GUGAHamiltonian}}()
+    interaction_map(key, space) = get!(local_maps, key) do
+        compile_hamiltonian(space, interaction)
+    end
     p = solver.subspace_policy
     resolver_policy = GraftCISubspaces.ResolventPolicy(
         max_iterations=p.max_iterations, max_matvecs=p.max_matvecs,
@@ -1367,6 +1435,8 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
         selected === nothing && (selected = axes(source.vectors, 2))
         all(i -> 1 <= i <= size(source.vectors,2), selected) ||
             throw(CIPreflightError(:invalid_source_state, "source state index is outside a starting sector"))
+        images = symmetric ? _interaction_images(interaction_map(key, source.space),
+            source, selected, solver.action_policy) : nothing
         # Lehmann identities are (charge, integer): disjoint ranges prevent
         # two different spins at the same N from sharing a Boltzmann group.
         for state in selected
@@ -1387,8 +1457,14 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
             end
             for target in targets
                 charge, target_spin = target
-                channels = _green_channels(indices, source.space, target_spin, addition)
+                channels = _green_channels(modes, source.space, target_spin, addition)
                 isempty(channels.modes) && continue
+                if symmetric
+                    m = length(channels.modes)
+                    aux = [j == 0 ? 0 : j + m for j in channels.columns]
+                    channels = merge(channels, (columns=vcat(channels.columns, aux),
+                                                spins=repeat(channels.spins, 2)))
+                end
                 H = get!(maps, target) do
                     manifold = TargetIrrep(action, U1Irrep(charge))
                     check = CISolveRequest(manifold, CompleteManifold();
@@ -1409,15 +1485,13 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
                 end
                 map = _CompiledHermitianMap{ComplexF64,typeof(H)}(H,
                     _greens_hamiltonian_identity(solver, H, H.space).digest, solver.action_policy)
-                for state in selected
+                H₁ = symmetric ? interaction_map(target, H.space) : nothing
+                interaction_ws = symmetric ? action_workspace(H₁, 1; policy=solver.action_policy) : nothing
+                for (j, state) in enumerate(selected)
                     vector = view(source.vectors, :, state)
-                    block = zeros(ComplexF64, length(H.space), length(channels.modes))
-                    for (column, mode) in enumerate(channels.modes)
-                        factor = addition ? Create(mode) : Annihilate(mode)
-                        transition = compile_transition(source.space, H.space, (factor,))
-                        ws = action_workspace(transition, 1; policy=solver.action_policy)
-                        mul!(view(block, :, column), transition, vector, channels.amplitude, 0, ws)
-                    end
+                    block = _green_source_block(source.space, H.space, vector, channels,
+                        addition, solver.action_policy, symmetric ? view(images, :, j) : nothing,
+                        H₁, interaction_ws)
                     norms = [norm(view(block, :, j)) for j in axes(block, 2)]
                     resolved = try
                         GraftCISubspaces.band_lanczos_resolvent(map, block;
@@ -1427,7 +1501,8 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
                             throw(CIPreflightError(:resolvent, sprint(showerror, error)))
                         rethrow()
                     end
-                    source_norms = [j == 0 ? 0.0 : norms[j] for j in channels.columns]
+                    physical = symmetric ? view(channels.columns, indices) : channels.columns
+                    source_norms = [k == 0 ? 0.0 : norms[k] for k in physical]
                     status = resolved isa GraftCISubspaces.ResolventSuccess ? :converged : resolved.reason
                     push!(statuses, status)
                     push!(part_diagnostics, (source_charge=source.charge, source_spin=spin,
@@ -1450,6 +1525,15 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
         state_offset += size(source.vectors, 2)
     end
     transitions, Tuple(statuses), source_catalog, Tuple(termination_reasons), Tuple(part_diagnostics)
+end
+
+function _physical_green_poles(joint, indices)
+    poles = LehmannPole{ComplexF64}[]
+    for pole in joint
+        weight = view(pole.residue, indices, indices)
+        all(iszero, weight) || push!(poles, LehmannPole(pole.energy, weight))
+    end
+    poles
 end
 
 function _greens_h0(problem::GraftImpurityProblems.ImpurityProblem)
@@ -1495,7 +1579,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
     Base.trylock(workspace.lock) || throw(BusyWorkspaceError())
     try
         _greens_charge_action(problem)
-        request.self_energy && (!request.addition || !request.removal) &&
+        request.self_energy !== false && (!request.addition || !request.removal) &&
             throw(CIPreflightError(:incomplete_coverage,
                 "self-energy requires both addition and removal Green-function parts"))
         existing = workspace.state.snapshot
@@ -1554,6 +1638,9 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
             catch
                 LehmannPole{ComplexF64}[]
             end
+            if request.self_energy isa SymmetricImprovedEstimator
+                partial_poles = _physical_green_poles(partial_poles, indices)
+            end
             result = CIGreensTermination(_greens_primary_reason(termination_reasons),
                 partial_poles, :partial, identities,
                 (sector_status=sector_status, termination_reasons=termination_reasons,
@@ -1606,10 +1693,20 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
                     Tuple(request.sectors), Tuple(request.sectors), zero_result, deepcopy(problem))
                 return zero_result
             end
+            discrete = nothing
+            if request.self_energy isa SymmetricImprovedEstimator
+                # Combine all thermal sources *before* the nonlinear Schur
+                # complement. The public Green function contains only G₁₁.
+                discrete = symmetric_improved_estimator(ensemble.poles; indices, max_bytes=available_bytes)
+                physical = _physical_green_poles(ensemble.poles, indices)
+                ensemble = LehmannResult(physical, nothing, ensemble.coverage_status, ensemble.diagnostics)
+            end
             evaluated = request.zgrid === nothing ? ensemble : evaluate_lehmann(ensemble, request.zgrid)
             green = evaluated.values
             sigma = nothing; sigma_condition = nothing
-            if request.self_energy
+            if discrete !== nothing
+                request.zgrid === nothing || (sigma = evaluate_self_energy(discrete, request.zgrid))
+            elseif request.self_energy === true
                 evaluated.coverage_status == :complete ||
                     throw(CIPreflightError(:incomplete_coverage,
                         "self-energy requires complete addition/removal sector coverage"))
@@ -1635,11 +1732,13 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
                  requested_mu=request.mu, included_mu=request.included_mu,
                  coverage_scope=:requested_source_set,
                  thermodynamic_coverage=_greens_thermodynamic_coverage(request)))
-            CIGreensResult(evaluated.poles, request.zgrid, green, sigma,
+            CIGreensResult(evaluated.poles, request.zgrid, green, sigma, discrete,
                            evaluated.coverage_status, identities, diagnostics,
                            sector_status)
         catch error
             error isa CIPreflightError && rethrow()
+            error isa GraftCIEnsembles.DiscreteSelfEnergyBudgetError &&
+                throw(CIPreflightError(:memory_budget, sprint(showerror, error)))
             throw(CIPreflightError(:greens_assembly, sprint(showerror, error)))
         end
         previous = workspace.state

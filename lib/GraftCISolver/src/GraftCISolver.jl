@@ -21,6 +21,7 @@ export AbstractImpuritySolver, AbstractImpurityWorkspace, AbstractImpuritySolveR
     TargetIrrep, U1Irrep, IrrepScan, Lowest, Below, CompleteManifold, SpinZ, TotalSpin,
     ConfigurationSpaceIdentity, CompiledHamiltonianIdentity,
     SolverPolicyIdentity, RequestIdentity,
+    SymmetricImprovedEstimator, DiscreteSelfEnergy, symmetric_improved_estimator, evaluate_self_energy,
     CIGreensStart, CIGreensSector, CIGreensRequest, CIGreensResult, CIGreensTermination, solve!, EnergyConvention, kappa, canonical_identity,
     BusyWorkspaceError, CIPreflightError, normalized_ci_monomials, AIMSymmetryCertificate, SpinPairing,
     audit_aim_symmetry, spin_diagnostic, BathLiftReport, FullAIMActionAudit,
