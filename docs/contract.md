@@ -125,5 +125,4 @@ states, including multiplicity, account for the full Fock space.
 Mathematical provenance is public: Kolorenč–Shick–Lichtenstein, PRB 92 085125
 (2015), DOI 10.1103/PhysRevB.92.085125; Wallerberger–Held, PRR 4 033238
 (2022), DOI 10.1103/PhysRevResearch.4.033238; and Davidson, JCP 17 87
-(1975), DOI 10.1016/0021-9991(75)90065-0.  No reference implementation or
-private behavioural-oracle source is tracked here.
+(1975), DOI 10.1016/0021-9991(75)90065-0.
