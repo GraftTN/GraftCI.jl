@@ -69,25 +69,20 @@ function _audit_impurity_weights(identity, nimp::Int)
     return nothing, false, :anonymous_only
 end
 
-function _audit_coupling_support(problem::GraftImpurityProblems.ImpurityProblem)
-    layout = GraftImpurityProblems.problem_layout(problem)
-    partition = GraftImpurityProblems.problem_partition(problem)
-    orbitals = GraftImpurityBaths.bath_orbitals(problem.bath)
-    names = GraftImpurityFoundations.block_names(partition)
+function _audit_coupling_support(V::AbstractMatrix)
     support = Tuple{Vararg{Int}}[]
-    for mode in eachindex(orbitals.energies)
-        block = names[orbitals.block_indices[mode]]
-        block_flavors = GraftImpurityFoundations.block_flavors(partition, block)
-        coupling = orbitals.couplings[mode]
-        length(coupling) == length(block_flavors) ||
-            throw(DimensionMismatch("bath coupling does not match block flavor order"))
-        indices = Int[]
-        for local_index in eachindex(coupling)
-            iszero(coupling[local_index]) && continue
-            push!(indices, GraftImpurityFoundations.flavor_index(
-                layout, block_flavors[local_index]))
-        end
-        push!(support, Tuple(indices))
+    for mode in axes(V, 2)
+        push!(support, Tuple(flavor for flavor in axes(V, 1)
+                             if !iszero(V[flavor, mode])))
+    end
+    Tuple(support)
+end
+
+function _audit_bath_hopping_support(h)
+    support = Tuple{Int,Int}[]
+    for left in 1:(size(h, 1) - 1), right in (left + 1):size(h, 2)
+        (!iszero(h[left, right]) || !iszero(h[right, left])) &&
+            push!(support, (left, right))
     end
     Tuple(support)
 end
@@ -112,8 +107,10 @@ function _audit_bad_gauge(orbitals, bath_weights::Tuple, support::Tuple,
 end
 
 function _audit_bath_weights(problem, impurity_weights::Tuple,
-                             charge_action::Bool, explicit_bath_weights)
-    support = _audit_coupling_support(problem)
+                             charge_action::Bool, explicit_bath_weights, frame)
+    matrices = _bath_matrices(problem, frame)
+    h, V = matrices.h, matrices.V
+    support = _audit_coupling_support(V)
     orbitals = GraftImpurityBaths.bath_orbitals(problem.bath)
     mixed = Int[]
     incompatible = Int[]
@@ -164,16 +161,26 @@ function _audit_bath_weights(problem, impurity_weights::Tuple,
     else
         bath_weights = Tuple(inferred)
     end
-    gauge = _audit_bad_gauge(orbitals, bath_weights, support, charge_action)
+    hopping_support = _audit_bath_hopping_support(h)
+    hopping_violations = Tuple((left, right) for (left, right) in hopping_support
+                               if bath_weights[left] !== nothing &&
+                                  bath_weights[right] !== nothing &&
+                                  bath_weights[left] != bath_weights[right])
+    # Diagonal entries of a rotated bath Hamiltonian are not its eigenvalues.
+    # Keep the legacy degeneracy diagnostic only in the original star frame.
+    gauge = frame === nothing ?
+        _audit_bad_gauge(orbitals, bath_weights, support, charge_action) : ()
     (support=support, support_weights=Tuple(support_weights),
      bath_weights=bath_weights, mixed=Tuple(unique(mixed)),
      incompatible=Tuple(unique(incompatible)), dark=Tuple(dark),
-     explicit_modes=Tuple(explicit_modes), gauge=gauge)
+     explicit_modes=Tuple(explicit_modes), hopping_support=hopping_support,
+     hopping_violations=hopping_violations, gauge=gauge)
 end
 
 function _audit_bath_status(data, charge_action::Bool)
     isempty(data.mixed) || return :broken
     isempty(data.incompatible) || return :no_invariant_extension
+    isempty(data.hopping_violations) || return :broken
     if !charge_action && !isempty(data.dark) &&
        any(data.bath_weights[mode] === nothing for mode in data.dark)
         return :missing_bath_weights
@@ -185,6 +192,7 @@ end
 """Build the exact hybridization-support bath-lift diagnostic."""
 function bath_lift_report(problem::GraftImpurityProblems.ImpurityProblem,
                           action_or_identity;
+                          frame=nothing,
                           explicit_bath_weights=nothing,
                           atol::Real=0.0, rtol::Real=0.0)
     isfinite(Float64(atol)) && atol >= 0 ||
@@ -204,7 +212,7 @@ function bath_lift_report(problem::GraftImpurityProblems.ImpurityProblem,
             (; invalid_action=true, atol=Float64(atol), rtol=Float64(rtol)))
     end
     data = _audit_bath_weights(problem, impurity_weights, charge_action,
-                               explicit_bath_weights)
+                               explicit_bath_weights, frame)
     status = _audit_bath_status(data, charge_action)
     covariance = status == :certified
     execution = charge_action && covariance ? :certified : :audit_only
@@ -214,6 +222,9 @@ function bath_lift_report(problem::GraftImpurityProblems.ImpurityProblem,
                    tolerance_diagnostic=(atol != 0 || rtol != 0),
                    atol=Float64(atol), rtol=Float64(rtol),
                    incompatible_bath_weight_modes=data.incompatible,
+                   bath_hopping_support=data.hopping_support,
+                   bath_hopping_weight_violations=data.hopping_violations,
+                   rotated_frame_gauge_diagnostic_skipped=(frame !== nothing),
                    anonymous_blocks_do_not_supply_weights=true)
     BathLiftReport(status, execution, certified, covariance, impurity_weights,
         data.bath_weights, weights, data.support, data.support_weights,
@@ -221,7 +232,7 @@ function bath_lift_report(problem::GraftImpurityProblems.ImpurityProblem,
 end
 
 function _audit_one_body(problem, impurity_weights::Tuple,
-                         bath_weights::Tuple, support::Tuple)
+                         bath_weights::Tuple, support::Tuple, bath_violations::Tuple)
     hloc = problem.h_loc.matrix
     nflavor = length(impurity_weights)
     local_violations = Tuple{Int,Int}[]
@@ -245,8 +256,9 @@ function _audit_one_body(problem, impurity_weights::Tuple,
                 push!(hybridization_violations, (flavor, mode))
         end
     end
-    (; passed=isempty(local_violations) && isempty(hybridization_violations),
-      local_violations=Tuple(local_violations), bath_violations=(),
+    (; passed=isempty(local_violations) && isempty(bath_violations) &&
+              isempty(hybridization_violations),
+      local_violations=Tuple(local_violations), bath_violations=Tuple(bath_violations),
       hybridization_violations=Tuple(hybridization_violations))
 end
 
@@ -277,9 +289,11 @@ end
 """Audit all normalized AIM monomials and exact one-body covariance."""
 function full_aim_action_audit(problem::GraftImpurityProblems.ImpurityProblem,
                                action_or_identity, terms;
+                               frame=nothing,
                                explicit_bath_weights=nothing,
                                atol::Real=0.0, rtol::Real=0.0)
     bath = bath_lift_report(problem, action_or_identity;
+                            frame=frame,
                             explicit_bath_weights=explicit_bath_weights,
                             atol=atol, rtol=rtol)
     if isempty(bath.impurity_weights)
@@ -289,22 +303,20 @@ function full_aim_action_audit(problem::GraftImpurityProblems.ImpurityProblem,
               hybridization_violations=()), (), (), Tuple(eachindex(terms)),
               (; invalid_action=true))
     end
+    one_body = _audit_one_body(problem, bath.impurity_weights, bath.bath_weights,
+                               bath.support, bath.diagnostics.bath_hopping_weight_violations)
     if bath.status in (:broken, :no_invariant_extension, :gauge_underdetermined)
         return FullAIMActionAudit(bath.status, :audit_only, false, false,
             bath.impurity_weights, bath.bath_weights, bath.weights, bath,
-            (; passed=false, local_violations=(), bath_violations=(),
-              hybridization_violations=()), (), (), Tuple(eachindex(terms)),
+            one_body, (), (), Tuple(eachindex(terms)),
             (; invalid_bath_lift=true, exact_normalized_audit=true))
     end
     if any(weight -> weight === nothing, bath.weights)
         return FullAIMActionAudit(:missing_bath_weights, :audit_only, false, false,
             bath.impurity_weights, bath.bath_weights, bath.weights, bath,
-            (; passed=false, local_violations=(), bath_violations=(),
-              hybridization_violations=()), (), (), Tuple(eachindex(terms)),
+            one_body, (), (), Tuple(eachindex(terms)),
             (; missing_bath_weights=true, exact_normalized_audit=true))
     end
-    one_body = _audit_one_body(problem, bath.impurity_weights,
-                               bath.bath_weights, bath.support)
     monomials = _audit_monomials(terms, bath.weights)
     monomial_ok = isempty(monomials.invalid) && all(iszero, monomials.deltas)
     covariance = bath.covariance_certified && one_body.passed && monomial_ok

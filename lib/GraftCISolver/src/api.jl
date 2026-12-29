@@ -58,6 +58,7 @@ const SpinBasis = Union{Type{CSFSpace},Type{GUGASpace}}
 
 struct CISolver{A<:ActionPolicy,L<:LocalPartitionPolicy,S<:SubspacePolicy,P<:SolverPolicy} <: AbstractImpuritySolver
     reference::BathReference
+    frame::Union{Nothing,CIBathFrame}
     truncation::Union{StrictChargeTransfer,RectangularChargeTransfer}
     spin_basis::SpinBasis
     energy_convention::EnergyConvention
@@ -70,7 +71,7 @@ struct CISolver{A<:ActionPolicy,L<:LocalPartitionPolicy,S<:SubspacePolicy,P<:Sol
     max_bytes::Int
 end
 
-function CISolver(reference::BathReference;
+function CISolver(basis::Union{BathReference,CIBathFrame};
                   truncation::Union{StrictChargeTransfer,RectangularChargeTransfer}=StrictChargeTransfer(0),
                   spin_basis::SpinBasis=GUGASpace,
                   policy=nothing, action_policy=nothing,
@@ -79,6 +80,10 @@ function CISolver(reference::BathReference;
                   max_iterations=nothing, max_matvecs=nothing,
                   max_bytes=nothing)
     energy_convention isa EnergyConvention || throw(ArgumentError("EnergyConvention must be explicit"))
+    frame = basis isa CIBathFrame ? basis : nothing
+    reference = frame === nothing ? basis : frame.reference
+    frame === nothing && reference.frame_id !== nothing &&
+        throw(ArgumentError("pass the CIBathFrame, not its tagged reference"))
     action = action_policy === nothing ? ActionPolicy() : action_policy
     action isa ActionPolicy || throw(ArgumentError("action_policy must be an ActionPolicy"))
     local_partition_policy isa LocalPartitionPolicy ||
@@ -103,7 +108,7 @@ function CISolver(reference::BathReference;
     end
     policy === nothing || policy isa SolverPolicyIdentity ||
         throw(ArgumentError("policy must be nothing or SolverPolicyIdentity"))
-    CISolver(reference, truncation, spin_basis, energy_convention, action,
+    CISolver(reference, frame, truncation, spin_basis, energy_convention, action,
              local_partition_policy, sub, policy, mi, mv, mb)
 end
 
@@ -113,13 +118,14 @@ struct _WorkspaceState
     lanes::Tuple
     last_result::Union{Nothing,AbstractImpuritySolveResult}
     snapshot::Union{Nothing,GraftImpurityProblems.ImpurityProblem}
+    frame_id::Union{Nothing,String}
 end
 
 mutable struct CIWorkspace <: AbstractImpurityWorkspace
     lock::ReentrantLock
     state::_WorkspaceState
 end
-CIWorkspace() = CIWorkspace(ReentrantLock(), _WorkspaceState(0, nothing, (), nothing, nothing))
+CIWorkspace() = CIWorkspace(ReentrantLock(), _WorkspaceState(0, nothing, (), nothing, nothing, nothing))
 function Base.getproperty(workspace::CIWorkspace, name::Symbol)
     name === :lock && return getfield(workspace, :lock)
     state = getfield(workspace, :state)
@@ -473,24 +479,13 @@ function _interaction_terms(problem::GraftImpurityProblems.ImpurityProblem)
                                 length(GraftImpurityFoundations.flavors(layout)))
 end
 
-function _impurity_terms(problem::GraftImpurityProblems.ImpurityProblem)
-    layout = GraftImpurityProblems.problem_layout(problem)
-    nimp = length(GraftImpurityFoundations.flavors(layout)); bath = GraftImpurityBaths.bath_orbitals(problem.bath)
-    terms = NormalizedFermionMonomial[]
-    append!(terms, one_body_terms(problem.h_loc.matrix))
-    for q in eachindex(bath.energies)
-        mode = nimp + q
-        bath.energies[q] != 0 && push!(terms, NormalizedFermionMonomial(bath.energies[q], (Annihilate(mode), Create(mode))))
-        block = GraftImpurityFoundations.block_names(problem.bath.partition)[bath.block_indices[q]]
-        block_flavor_order = GraftImpurityFoundations.block_flavors(problem.bath.partition, block)
-        for (local_index, flavor) in enumerate(block_flavor_order)
-            global_index = GraftImpurityFoundations.flavor_index(layout, flavor)
-            v = bath.couplings[q][local_index]
-            v == 0 && continue
-            push!(terms, NormalizedFermionMonomial(v, (Annihilate(mode), Create(global_index))))
-            push!(terms, NormalizedFermionMonomial(conj(v), (Annihilate(global_index), Create(mode))))
-        end
-    end
+function _aim_one_body(problem, frame)
+    (; h, V) = _bath_matrices(problem, frame)
+    [problem.h_loc.matrix V; V' h]
+end
+
+function _impurity_terms(problem::GraftImpurityProblems.ImpurityProblem, frame=nothing)
+    terms = one_body_terms(_aim_one_body(problem, frame))
     append!(terms, _interaction_terms(problem))
     normalized = normalize_monomials(terms)
     _number_conserving(normalized) || throw(ArgumentError("CI supports only number-conserving Hamiltonian terms"))
@@ -511,10 +506,19 @@ function _target_charge(manifold, problem)
     throw(ArgumentError("CISolver requires a fixed action-bound TargetIrrep"))
 end
 
-function _spin_pairs(pairing, spin, nimp, nbath, terms)
+function _spin_pairs(pairing, spin, nimp, nbath, terms, frame)
     pairing === nothing && return ()
     _validate_spin_pairing_counts(pairing, nimp, nbath)
     spin === nothing && return () # diagnostic only, never project
+    if frame !== nothing
+        W = frame.rotation
+        for (i, j) in pairing.bath_pairs, (k, l) in pairing.bath_pairs
+            iszero(W[i, l]) && iszero(W[j, k]) ||
+                throw(ArgumentError("bath frame mixes spin projections"))
+            spin isa TotalSpin && W[i, k] != W[j, l] &&
+                throw(ArgumentError("TotalSpin requires one common spatial bath rotation"))
+        end
+    end
     pairs = _spin_global_pairs(pairing, nimp)
     certify_spin_symmetry(terms, pairs; su2=spin isa TotalSpin)
     pairs
@@ -632,13 +636,14 @@ function _sector_estimate(solver, nb, ni, term_count, N, spin, pairs)
     (; dim, det, width, bytes)
 end
 
-function _problem_snapshot_bytes(problem::GraftImpurityProblems.ImpurityProblem)
+function _problem_snapshot_bytes(problem::GraftImpurityProblems.ImpurityProblem, frame)
     layout = GraftImpurityProblems.problem_layout(problem)
     bath = GraftImpurityBaths.bath_orbitals(problem.bath)
     nimp = length(GraftImpurityFoundations.flavors(layout))
     nmodes = nimp + length(bath.energies)
     BigInt(7000) + BigInt(max(nmodes, 1)) * BigInt(128) +
-        BigInt(max(nimp * nimp, 1)) * BigInt(sizeof(ComplexF64))
+        BigInt(max(nimp * nimp, 1)) * BigInt(sizeof(ComplexF64)) +
+        (frame === nothing ? 0 : Base.summarysize(frame))
 end
 
 function _preflight_aggregate_budget(solver::CISolver,
@@ -647,8 +652,8 @@ function _preflight_aggregate_budget(solver::CISolver,
     layout = GraftImpurityProblems.problem_layout(problem)
     bath_count = length(GraftImpurityBaths.bath_orbitals(problem.bath))
     impurity_count = length(GraftImpurityFoundations.flavors(layout))
-    terms = _impurity_terms(problem)
-    pairs = _spin_pairs(request.spin_pairing, request.spin_sector, impurity_count, bath_count, terms)
+    terms = _impurity_terms(problem, solver.frame)
+    pairs = _spin_pairs(request.spin_pairing, request.spin_sector, impurity_count, bath_count, terms, solver.frame)
     manifolds = request.manifold isa IrrepScan ?
         Tuple(TargetIrrep(request.manifold.action_identity, target) for target in request.manifold.targets) :
         (request.manifold,)
@@ -659,7 +664,7 @@ function _preflight_aggregate_budget(solver::CISolver,
                                     target_charge, request.spin_sector, pairs)
         push!(estimates, estimate.bytes)
     end
-    snapshot_charge = _problem_snapshot_bytes(problem)
+    snapshot_charge = _problem_snapshot_bytes(problem, solver.frame)
     total_required = sum(estimates; init=big(0)) + snapshot_charge
     total_required <= BigInt(solver.max_bytes) ||
         throw(CIPreflightError(:memory_budget,
@@ -703,9 +708,9 @@ function _build_lane(solver::CISolver, problem::GraftImpurityProblems.ImpurityPr
     imp_count = length(GraftImpurityFoundations.flavors(layout))
     spin = request_identity === nothing ? nothing : request_identity.spin_sector
     pairing = request_identity === nothing ? nothing : request_identity.spin_pairing
-    terms = _impurity_terms(problem)
-    pairs = _spin_pairs(pairing, spin, imp_count, bath_count, terms)
-    audit = full_aim_action_audit(problem, action_identity, terms)
+    terms = _impurity_terms(problem, solver.frame)
+    pairs = _spin_pairs(pairing, spin, imp_count, bath_count, terms, solver.frame)
+    audit = full_aim_action_audit(problem, action_identity, terms; frame=solver.frame)
     audit.certified || throw(ArgumentError("full-AIM ChargeU1 action audit failed: $(audit.status)"))
     estimate = _sector_estimate(solver, bath_count, imp_count, length(terms), N, spin, pairs)
     if iszero(estimate.dim)
@@ -727,7 +732,7 @@ function _build_lane(solver::CISolver, problem::GraftImpurityProblems.ImpurityPr
         spin === nothing ? (pairing, request_identity.spin_tolerance) :
         (pairing, spin, request_identity.spin_tolerance)
     target_identity = request_target === nothing ? nothing :
-        RequestIdentity((manifold, request_target, spin_identity))
+        RequestIdentity((manifold, request_target, spin_identity, solver.reference.frame_id))
     request_target === nothing || _validate_initial_subspace(initial_subspace, space, request_target,
                                                              request_identity === nothing ? :reject : request_identity.initial_rank_policy,
                                                              target_identity)
@@ -971,7 +976,7 @@ function _validated_lanes(solver, problem, request; initial_subspaces=nothing, i
     end : (_build_lane(solver, problem, request.manifold;
         request_target=request.target, initial_subspace=initial_subspace,
         request_identity=request),)
-    snapshot_charge = _problem_snapshot_bytes(problem)
+    snapshot_charge = _problem_snapshot_bytes(problem, solver.frame)
     persistent = sum((lane.lane_bytes for lane in lanes); init=big(0)) + snapshot_charge
     persistent <= BigInt(solver.max_bytes) ||
         throw(CIPreflightError(:memory_budget,
@@ -984,6 +989,16 @@ function _validated_lanes(solver, problem, request; initial_subspaces=nothing, i
     Tuple(lane.subspace_policy === nothing ? lane :
           merge(lane, (subspace_policy=_policy_with_max_bytes(lane.subspace_policy, remaining_int),))
           for lane in lanes)
+end
+
+function _check_workspace(workspace, solver, problem)
+    solver.frame === nothing || _check_frame(solver.frame)
+    existing = workspace.state.snapshot
+    existing === nothing && return
+    workspace.state.frame_id == solver.reference.frame_id ||
+        throw(CIPreflightError(:frame_identity, "CIWorkspace belongs to a different bath frame"))
+    canonical_identity(existing) == canonical_identity(problem) ||
+        throw(CIPreflightError(:snapshot_identity, "CIWorkspace snapshot identity mismatch"))
 end
 
 function solve!(workspace::CIWorkspace, solver::CISolver,
@@ -1000,8 +1015,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
             request.manifold isa TargetIrrep && initial_subspaces !== nothing && throw(ArgumentError("fixed requests use initial_subspace"))
             initial_subspaces === nothing || initial_subspaces isa AbstractVector || initial_subspaces isa Tuple ||
                 throw(CIPreflightError(:initial_subspaces, "scan initial_subspaces must be a reusable vector or tuple"))
-            existing = workspace.state.snapshot
-            existing === nothing || canonical_identity(existing) == canonical_identity(problem) || throw(ArgumentError("CIWorkspace snapshot identity mismatch"))
+            _check_workspace(workspace, solver, problem)
             preflight_starts = request.manifold isa IrrepScan && initial_subspaces !== nothing ? collect(initial_subspaces) : nothing
             preflight_starts === nothing || length(preflight_starts) == length(request.manifold.targets) || throw(DimensionMismatch("initial_subspaces lane count"))
         catch error
@@ -1032,7 +1046,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
         previous = workspace.state
         workspace.state = _WorkspaceState(previous.generation + 1,
                                           lanes, lanes, result,
-                                          preflight_problem)
+                                          preflight_problem, solver.reference.frame_id)
         result
     finally
         Base.unlock(workspace.lock)
@@ -1164,9 +1178,9 @@ function _greens_preflight_budget(solver::CISolver,
     nimp = length(GraftImpurityFoundations.flavors(GraftImpurityProblems.problem_layout(problem)))
     nbath = length(GraftImpurityBaths.bath_orbitals(problem.bath))
     total = nimp + nbath
-    terms = _impurity_terms(problem)
+    terms = _impurity_terms(problem, solver.frame)
     spin = last(_sector_key(first(request.sectors)))
-    pairs = _spin_pairs(request.spin_pairing, spin, nimp, nbath, terms)
+    pairs = _spin_pairs(request.spin_pairing, spin, nimp, nbath, terms, solver.frame)
     # The cache and all size estimates use the same (N, spin) key. A source
     # may also serve as a destination for several other sectors.
     estimates = Dict{Tuple{Int,SpinSector},NamedTuple}()
@@ -1208,7 +1222,7 @@ function _greens_preflight_budget(solver::CISolver,
             end
         end
     end
-    persistent = _problem_snapshot_bytes(problem) +
+    persistent = _problem_snapshot_bytes(problem, solver.frame) +
                  sum(e.bytes for e in values(estimates) if e.dim > 0)
     persistent += transition_storage * (sizeof(Int) + sizeof(Float64))
     if spin isa TotalSpin && solver.spin_basis === GUGASpace
@@ -1268,7 +1282,7 @@ function _greens_request_identity(request::CIGreensRequest, sectors=request.sect
         request.beta, request.mu, request.included_mu, request.zero_temperature,
         request.zgrid, request.self_energy, request.coverage_status,
         request.coverage_certified, request.source_state_sets,
-        Tuple(s isa CIGreensSector ? s.identity : s for s in sectors)))
+        Tuple(s isa CIGreensSector ? (s.identity, s.space.reference.frame_id) : s for s in sectors)))
 end
 
 function _greens_global_modes(sector::CIGreensSector)
@@ -1508,7 +1522,7 @@ function _greens_transition_set(request::CIGreensRequest, indices::Vector{Int},
                     push!(part_diagnostics, (source_charge=source.charge, source_spin=spin,
                         source_state=state, addition, target_charge=charge, target_spin, source_norms,
                         zero_source=source_norms .== 0, resolver_status=status,
-                        resolver_diagnostics=resolved.diagnostics))
+                        matvecs=resolved.matvecs, resolver_diagnostics=resolved.diagnostics))
                     if resolved isa GraftCISubspaces.ResolventTermination
                         any(>(resolver_policy.rank_reveal_atol), norms) &&
                             push!(termination_reasons, resolved.reason)
@@ -1536,27 +1550,6 @@ function _physical_green_poles(joint, indices)
     poles
 end
 
-function _greens_h0(problem::GraftImpurityProblems.ImpurityProblem)
-    layout = GraftImpurityProblems.problem_layout(problem)
-    nimp = length(GraftImpurityFoundations.flavors(layout))
-    orbitals = GraftImpurityBaths.bath_orbitals(problem.bath)
-    nbath = length(orbitals); H = zeros(ComplexF64, nimp + nbath, nimp + nbath)
-    H[1:nimp, 1:nimp] .= ComplexF64.(problem.h_loc.matrix)
-    for q in 1:nbath
-        mode = nimp + q
-        H[mode, mode] = orbitals.energies[q]
-        block = GraftImpurityFoundations.block_names(problem.bath.partition)[orbitals.block_indices[q]]
-        block_flavors = GraftImpurityFoundations.block_flavors(problem.bath.partition, block)
-        for (local_index, flavor) in enumerate(block_flavors)
-            global_index = GraftImpurityFoundations.flavor_index(layout, flavor)
-            v = orbitals.couplings[q][local_index]
-            H[global_index, mode] += v
-            H[mode, global_index] += conj(v)
-        end
-    end
-    H
-end
-
 function _greens_sigma(values::Array{ComplexF64,3}, grid::Vector{ComplexF64}, h0::Matrix{ComplexF64})
     n = size(values, 1); size(values, 2) == n == size(h0,1) || throw(DimensionMismatch("Green/H0 dimensions disagree"))
     sigma = zeros(ComplexF64, n, n, length(grid)); condition = Float64[]
@@ -1582,9 +1575,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
         request.self_energy !== false && (!request.addition || !request.removal) &&
             throw(CIPreflightError(:incomplete_coverage,
                 "self-energy requires both addition and removal Green-function parts"))
-        existing = workspace.state.snapshot
-        existing === nothing || canonical_identity(existing) == canonical_identity(problem) ||
-            throw(CIPreflightError(:snapshot_identity, "CIWorkspace snapshot identity mismatch"))
+        _check_workspace(workspace, solver, problem)
         request.included_mu == solver.energy_convention.included_mu ||
             throw(CIPreflightError(:energy_frame,
                 "CIGreensRequest.included_mu must match solver EnergyConvention"))
@@ -1600,13 +1591,14 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
         catch error
             if error isa _GreensSectorTermination
                 identities = (configuration_space=(),
-                              compiled_hamiltonian=CompiledHamiltonianIdentity((:greens_sector_termination, request.sectors)),
+                              compiled_hamiltonian=CompiledHamiltonianIdentity((:greens_sector_termination,
+                                  solver.reference.frame_id, request.sectors)),
                               solver_policy=_greens_policy_identity(solver),
                                   request=_greens_request_identity(request, request.sectors))
                 result = CIGreensTermination(error.reason, LehmannPole{ComplexF64}[],
                     :partial, identities, error.diagnostics, ())
                 previous = workspace.state
-                workspace.state = _WorkspaceState(previous.generation + 1, (), (), result, deepcopy(problem))
+                workspace.state = _WorkspaceState(previous.generation + 1, (), (), result, deepcopy(problem), solver.reference.frame_id)
                 return result
             end
             _raise_preflight(error)
@@ -1649,7 +1641,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
                  part_diagnostics=part_diagnostics), sector_status)
             previous = workspace.state
             workspace.state = _WorkspaceState(previous.generation + 1,
-                Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem))
+                Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem), solver.reference.frame_id)
             return result
         end
         if isempty(transitions)
@@ -1666,7 +1658,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
                  part_diagnostics=part_diagnostics), sector_status)
             previous = workspace.state
             workspace.state = _WorkspaceState(previous.generation + 1,
-                Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem))
+                Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem), solver.reference.frame_id)
             return result
         end
         result = try
@@ -1690,7 +1682,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
                      indices=indices, part_diagnostics=part_diagnostics), sector_status)
                 previous = workspace.state
                 workspace.state = _WorkspaceState(previous.generation + 1,
-                    Tuple(request.sectors), Tuple(request.sectors), zero_result, deepcopy(problem))
+                    Tuple(request.sectors), Tuple(request.sectors), zero_result, deepcopy(problem), solver.reference.frame_id)
                 return zero_result
             end
             discrete = nothing
@@ -1711,7 +1703,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
                     throw(CIPreflightError(:incomplete_coverage,
                         "self-energy requires complete addition/removal sector coverage"))
                 green === nothing && throw(ArgumentError("self-energy requires explicit Green-function values"))
-                h0 = _greens_h0(problem)
+                h0 = _aim_one_body(problem, solver.frame)
                 # The compiled one-body operator is stored in the included
                 # chemical-potential frame.  Pole positions above are in the
                 # requested frame, so shift H0 exactly once for Dyson.
@@ -1726,7 +1718,9 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
             identities = (configuration_space=config_id, compiled_hamiltonian=ham_id,
                           solver_policy=policy_id, request=request_id)
             diagnostics = merge(evaluated.diagnostics,
-                (indices=indices, sector_status=sector_status,
+                (indices=indices, sector_status=sector_status, bath_frame=solver.reference.frame_id,
+                 preflight_bytes=solver.max_bytes - available_bytes,
+                 resolvent_matvecs=sum(p -> get(p, :matvecs, 0), part_diagnostics; init=0),
                  part_diagnostics=part_diagnostics,
                  sigma_condition=sigma_condition, source_count=length(transitions),
                  requested_mu=request.mu, included_mu=request.included_mu,
@@ -1743,7 +1737,7 @@ function solve!(workspace::CIWorkspace, solver::CISolver,
         end
         previous = workspace.state
         workspace.state = _WorkspaceState(previous.generation + 1,
-            Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem))
+            Tuple(request.sectors), Tuple(request.sectors), result, deepcopy(problem), solver.reference.frame_id)
         result
     finally
         Base.unlock(workspace.lock)
