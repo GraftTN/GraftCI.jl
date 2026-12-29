@@ -14,9 +14,11 @@ struct BathReference
     rtol::Float64
     tie_policy::Symbol
     tie_occupations::Union{Nothing,Tuple{Vararg{Bool}}}
+    frame_id::Union{Nothing,String}
     function BathReference(occupied::AbstractVector{Bool}; mu_ref=nothing,
                            reference_atol::Real=0, reference_rtol::Real=0,
-                           tie_policy::Symbol=:explicit, tie_occupations=nothing)
+                           tie_policy::Symbol=:explicit, tie_occupations=nothing,
+                           frame_id::Union{Nothing,String}=nothing)
         a, r = Float64(reference_atol), Float64(reference_rtol)
         a >= 0 && r >= 0 && isfinite(a) && isfinite(r) || throw(ArgumentError("invalid reference tolerances"))
         mu = mu_ref === nothing ? nothing : Float64(mu_ref)
@@ -24,10 +26,14 @@ struct BathReference
         tie_policy in (:explicit, :reject) || throw(ArgumentError("tie_policy must be :explicit or :reject"))
         ties = tie_occupations === nothing ? nothing : Tuple(Bool.(tie_occupations))
         ties === nothing || length(ties) == length(occupied) || throw(ArgumentError("tie occupation length mismatch"))
-        new(Tuple(Bool.(occupied)), mu, a, r, tie_policy, ties)
+        new(Tuple(Bool.(occupied)), mu, a, r, tie_policy, ties, frame_id)
     end
 end
-canonical_bytes(x::BathReference) = canonical_bytes((:BathReference, x.occupied, x.mu_ref, x.atol, x.rtol, x.tie_policy, x.tie_occupations))
+function _reference_key(x::BathReference)
+    key = (x.occupied, x.mu_ref, x.atol, x.rtol, x.tie_policy, x.tie_occupations)
+    x.frame_id === nothing ? key : (key..., x.frame_id)
+end
+canonical_bytes(x::BathReference) = canonical_bytes((:BathReference, _reference_key(x)...))
 
 struct RejectTie end
 struct ExplicitTieOccupations
@@ -211,7 +217,7 @@ function ConfigSpace(n_bath::Integer, n_impurity::Integer, reference::BathRefere
         end
         offset += dim
     end
-    ident = ConfigurationSpaceIdentity(nb, ni, (Tuple(reference.occupied), reference.mu_ref, reference.atol, reference.rtol, reference.tie_policy, reference.tie_occupations), N,
+    ident = ConfigurationSpaceIdentity(nb, ni, _reference_key(reference), N,
         effective isa StrictChargeTransfer ? (:strict, effective.max_order) : (:rectangular, effective.max_holes, effective.max_particles), :colex_product_one_based)
     ConfigSpace(nb, ni, reference, N, effective, blocks, states, index, ident)
 end

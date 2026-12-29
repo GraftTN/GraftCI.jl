@@ -234,8 +234,7 @@ function GUGASpace(nb::Integer, ni::Integer, reference::BathReference, N::Intege
     i == dim + 1 || throw(AssertionError("GUGA path count differs from the spin multiplicity"))
     policy_key = cap isa StrictChargeTransfer ? (:strict, cap.max_order) :
         (:rectangular, cap.max_holes, cap.max_particles)
-    ref_key = (reference.occupied, reference.mu_ref, reference.atol, reference.rtol,
-               reference.tie_policy, reference.tie_occupations)
+    ref_key = _reference_key(reference)
     identity = ConfigurationSpaceIdentity(nb, ni, ref_key, N, (policy_key..., :guga, pairs, two_s),
                                           :guga_paths_one_based)
     GUGASpace(nb, ni, reference, N, cap, pairs, two_s, identity, occupations, offsets,

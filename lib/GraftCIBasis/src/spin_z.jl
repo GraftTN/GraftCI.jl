@@ -142,8 +142,7 @@ function SpinZSpace(n_bath::Integer, n_impurity::Integer, reference::BathReferen
     end
     policy_key = effective isa StrictChargeTransfer ? (:strict, effective.max_order) :
         (:rectangular, effective.max_holes, effective.max_particles)
-    ref_key = (reference.occupied, reference.mu_ref, reference.atol, reference.rtol,
-               reference.tie_policy, reference.tie_occupations)
+    ref_key = _reference_key(reference)
     identity = ConfigurationSpaceIdentity(nb, ni, ref_key, N, (policy_key..., :spin_z, ordered_pairs, two_sz),
                                           :spin_z_colex_product_one_based)
     SpinZSpace(nb, ni, reference, N, effective, ordered_pairs, two_sz, sizes, masks, position,
