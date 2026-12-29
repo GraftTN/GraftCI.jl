@@ -40,7 +40,19 @@ function normalized_weight(L::AbstractMatrix)
     trW = real(tr(W)); trW > 0 || throw(ArgumentError("weight factor is zero"))
     W ./ trW
 end
-canonical_weights(values::AbstractVector{<:Real}, β::Real) = begin β > 0 && isfinite(β) || throw(ArgumentError("β must be finite positive")); z = -Float64(β) .* Float64.(values); p = exp.(z .- maximum(z)); p ./ sum(p) end
+"""Normalized trace and partition function relative to the minimum supplied (grand) energy."""
+function thermal_statistics(energies::AbstractVector{<:Real}, β::Real, multiplicities::AbstractVector{<:Integer})
+    β > 0 && isfinite(β) || throw(ArgumentError("β must be finite positive"))
+    length(energies) == length(multiplicities) && all(>(0), multiplicities) ||
+        throw(ArgumentError("one positive multiplicity is required per energy"))
+    minimum_energy = Float64(minimum(energies))
+    weights = multiplicities .* exp.(-Float64(β) .* (Float64.(energies) .- minimum_energy))
+    partition = sum(weights)
+    weights ./= partition
+    (; minimum_energy, partition, weights)
+end
+canonical_weights(values::AbstractVector{<:Real}, β::Real) =
+    thermal_statistics(values, β, ones(Int, length(values))).weights
 grand_canonical_weights(values::AbstractVector{<:Real}, charges::AbstractVector{<:Integer}, β::Real, μ::Real) = begin κ = Float64.(values) .- (Float64(μ) .* Float64.(charges)); canonical_weights(κ, β) end
 struct LehmannPole{T}
     energy::Float64
@@ -166,6 +178,7 @@ function _transition_weights(transitions::AbstractVector{<:LehmannTransition};
         minimum_κ = minimum(group_κ)
         active = findall(value -> value == minimum_κ, group_κ)
         group_weights[active] .= multiplicities[active]
+        group_weights ./= sum(group_weights)
         ensemble_status = :zero_temperature_degenerate
     else
         beta isa Real || throw(ArgumentError("finite-temperature beta must be finite and positive"))
@@ -173,10 +186,8 @@ function _transition_weights(transitions::AbstractVector{<:LehmannTransition};
             throw(ArgumentError("finite-temperature beta must be finite and positive"))
         μ = Float64(mu); μin = Float64(included_mu)
         isfinite(μ) && isfinite(μin) || throw(ArgumentError("requested and included chemical potentials must be finite"))
-        shifted = -β .* (group_κ .- minimum(group_κ))
-        group_weights = multiplicities .* exp.(shifted)
+        group_weights = thermal_statistics(group_κ, β, multiplicities).weights
     end
-    group_weights ./= sum(group_weights)
     weights_by_state = Dict(zip(group_keys, group_weights))
     weights = [weights_by_state[t.source_state] for t in transitions]
     weights, ensemble_status

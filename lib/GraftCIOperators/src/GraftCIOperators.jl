@@ -9,6 +9,7 @@ include("csf.jl")
 include("guga_terms.jl")
 include("guga_segments.jl")
 include("guga.jl")
+include("one_body_density.jl")
 include("partition.jl")
 export Create, Annihilate, NormalizedFermionMonomial, normalize_monomials,
     CompiledHamiltonian, GUGAHamiltonian, compile_hamiltonian, CompiledTransition, GUGATransition,
@@ -18,6 +19,6 @@ export Create, Annihilate, NormalizedFermionMonomial, normalize_monomials,
     hermiticity_certificate, action_workspace, OperatorRoutingClass,
     DisabledLocalPartition, ExactLocalConnectivity, DiagnosticThresholdConnectivity,
     LocalHilbertPartitionReport, local_partition_report,
-    ActionWorkspace, one_body_terms, density_density_terms, kanamori_terms,
+    ActionWorkspace, one_body_density, one_body_terms, density_density_terms, kanamori_terms,
     coulomb_terms, BareCoulombTensor, AntisymmetrizedVertex, certify_spin_symmetry
 end
