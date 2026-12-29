@@ -16,9 +16,10 @@ import GraftImpurityFoundations: solve!
 include("audit.jl")
 include("bath_frame.jl")
 include("api.jl")
+include("thermal.jl")
 export AbstractImpuritySolver, AbstractImpurityWorkspace, AbstractImpuritySolveRequest,
     AbstractImpuritySolveResult, CISolver, CIWorkspace, CISolveRequest,
-    CIBathFrame, natural_bath_frame,
+    CIBathFrame, CIThermalEnsemble, thermal_ensemble, bath_density, natural_bath_frame,
     AbstractCISolveResult, CIRitzSolveResult, CIManifoldResult, CINonconvergedResult, CIScanResult,
     TargetIrrep, U1Irrep, IrrepScan, Lowest, Below, CompleteManifold, SpinZ, TotalSpin,
     ConfigurationSpaceIdentity, CompiledHamiltonianIdentity,

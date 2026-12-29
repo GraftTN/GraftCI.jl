@@ -122,6 +122,108 @@ the requested global mode order, including both spin blocks when requested.
 `diagnostics.thermodynamic_coverage == :complete` indicates that the selected
 states, including multiplicity, account for the full Fock space.
 
+## Frozen thermal bath frame
+
+The default `CISolver(reference; ...)` uses the original diagonal star.
+For a complete runnable example, including a save/load round trip, run
+from the checkout with the solver's test environment (which declares the
+impurity model packages):
+
+```sh
+julia --startup-file=no --project=lib/GraftCISolver/test examples/thermal_bath_rotation.jl
+```
+
+For an existing problem, specify candidate sectors, a root capacity for
+each, and the same chemical-potential convention used to build the model:
+
+```julia
+options = (; energy_convention=EnergyConvention(mu_in), subspace_policy=policy)
+pilot_solver = CISolver(reference; truncation=StrictChargeTransfer(4), options...)
+trace_options = (; beta, mu, spin_pairing=pairing, relative_cutoff=1e-6)
+pilot = thermal_ensemble(pilot_solver, problem, starts; trace_options...)
+D = bath_density(pilot)
+frame = natural_bath_frame(problem, pilot)
+for M in (4, 5, 6)
+    solver = CISolver(frame; truncation=StrictChargeTransfer(M), options...)
+    trace = thermal_ensemble(solver, problem, starts; trace_options...)
+    request = CIGreensRequest(trace; zgrid, self_energy=SymmetricImprovedEstimator())
+    response = solve!(CIWorkspace(), solver, problem, request)
+end
+```
+
+`starts` is a tuple of `CIGreensStart(N, 1:k; spin_sector=...)` entries,
+or integer charges for the lowest charge-only state. List every candidate
+sector for the chosen order. With no cutoff the solver requests exactly
+those roots, plus one guard unless the sector is exhausted. A split
+boundary is an error. With a cutoff, `k` is the maximum **selected** count
+per sector. The search uses up to `k+1` roots, bounded by dimension. Set
+the restart capacity accordingly. Across candidates use a single minimum of
+`K = E - (mu - mu_in) N`. Keep states with
+`exp(-beta * (K - Kmin)) >= relative_cutoff` **before** multiplying by
+`2S+1`. A missing first excluded root, an unresolved cutoff or a failed
+solve cannot silently yield a frame. A Boltzmann cutoff never limits the
+addition/removal target spaces. Fixed-`Sz` members are explicit, not
+automatically completed into multiplets.
+
+`trace.partition` is the selected sum relative to `trace.minimum_energy`
+(Kmin). `trace.weights` is normalized in sector/root order, including
+multiplicity once. `trace.provenance.selection` records selected counts,
+energies, residuals, first excluded energies in the input frame and the
+solver's ordering status. Guard separation is not a proof of global Ritz
+ordering. `trace.provenance.coverage` describes the full Fock trace;
+`CIGreensRequest(trace; ...)` requests both branches by default and binds
+the selected sources and their thermodynamic parameters. Check for
+`CIGreensResult` rather than using partial poles from a termination.
+
+The reduction contracts **P b†ⱼ bᵢ P**, not two individually projected
+ladders. `GraftCIOperators.one_body_density(space, vectors, weights)`
+returns a spin-mode matrix on determinants and the spin trace divided by
+two in pair order on spin-adapted spaces. Direct GUGA uses single-generator
+walks. The ensemble exposes `impurity_density` in original flavor order
+and `bath_density` in its solver's spin-mode order; `bath_density(trace)`
+returns the latter in **original star** coordinates. For TotalSpin the
+selector uses the spatial per-spin density and applies the same rotation
+to both partners. SpinZ keeps separate up/down blocks. Charge-only inputs
+do not imply any spin pairing.
+
+In each allowed block retain the original rank r. The top r natural
+occupations maximize tr(Pₒ D) and minimize
+`r + tr(D) - 2 tr(Pₒ D)` on the **pilot**. A cut-spanning occupation gap
+at or below `tie_atol` (default `1e-10`) requires an explicit admissible
+choice, not an arbitrary eigenvector. The lower-level
+`natural_bath_frame(problem, reference, D; spin_pairing, labels)` accepts
+a spatial per-spin D when paired or a spin-mode D otherwise. Optional
+equal labels restrict mixing further. The frame keeps occupied slots
+fixed (`frame.reference.occupied`); no bath orbital is active outside the
+joint hole-plus-particle limit. `frame.diagnostics` contains the projector,
+occupations and gap per block (`blocks`), and `cost_before`/`cost_after`
+per spin for a paired frame, summed over modes otherwise. These are not
+predictions of the re-solved density or self-energy.
+
+For `b = W b_rot`, `frame.rotation` is W, `frame.h` is W† h_b W and
+`frame.V` is V W in full spin-mode order. Diagonalize within the two
+subspaces separately, order by energy, and fix each column phase at its
+largest component. Retain the entire cross block; do not threshold
+hoppings. Thus V(zI−h_b)⁻¹V† is unchanged. The star, impurity operators
+and interactions are not modified. Full Dyson, lowering and the audits
+(`frame=frame`) use these same matrices. For bath-resolved Green functions
+the inverse coordinate map is `G_star = U * G_rot * U'` with
+`U = diag(I_imp, W)`. At finite M, changing the projector need not
+preserve the spectrum or make projected Dyson equal to SIE.
+
+Supply a chosen unitary with `CIBathFrame(problem, reference, W)` (full
+bath order) or `CIBathFrame(problem, reference, W_spatial; spin_pairing=pairing)`.
+For exact replay in a matching Julia environment use
+`Serialization.serialize(path, frame)` and `Serialization.deserialize(path)`
+on trusted files. Save the realized frame, not just occupations. Its
+physical identity includes the original bath, rotation, slots and
+provenance. A workspace is bound to that frame: use a fresh workspace
+when switching frames. New orders require fresh sectors and weights.
+The example reports actual Hamiltonian hopping pairs, preflight storage
+estimates, scalar eigensolver/resolvent matvecs, cumulative allocation,
+process peak RSS and wall times including compilation. The preflight
+estimates do not measure RSS or the separate SIE compression peak.
+
 ## Symmetric Improved Estimator (SIE)
 
 Use `self_energy=SymmetricImprovedEstimator()` for an unbroadened impurity

@@ -467,7 +467,21 @@ function _res_reveal(W::AbstractMatrix{T}, Q::AbstractMatrix{T},
     Qnext = _res_source_qr(W, policy)[1]
     if size(Q, 2) > 0 && size(Qnext, 2) > 0
         tolerance = policy.orthogonality_atol + policy.orthogonality_rtol
-        norm(_res_overlap(Q, Qnext), 2) <= tolerance ||
+        overlap = _res_overlap(Q, Qnext)
+        if policy.reorthogonalization isa FullReorthogonalization && norm(overlap, 2) > tolerance
+            # Normalizing a weak singular direction can amplify its component
+            # in the old basis. Orthogonalize the *normalized* block, preserving
+            # the rank already selected from W. Never complete a lost direction.
+            _res_subtract!(Qnext, Q, overlap)
+            F = qr!(Qnext)
+            minimum(abs, diag(F.R)) > policy.rank_reveal_atol + policy.rank_reveal_rtol ||
+                throw(_ResolventOrthogonalityFailure("normalized frontier lost rank after projection"))
+            Qnext = Matrix(F.Q)
+            norm(Qnext' * Qnext - I, 2) <= tolerance ||
+                throw(_ResolventOrthogonalityFailure("normalized frontier is not orthonormal"))
+            overlap = _res_overlap(Q, Qnext)
+        end
+        norm(overlap, 2) <= tolerance ||
             throw(_ResolventOrthogonalityFailure(
                 "accepted resolvent block violates declared orthogonality tolerance"))
     end
